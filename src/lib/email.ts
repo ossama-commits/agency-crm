@@ -1,0 +1,426 @@
+import nodemailer from "nodemailer";
+import { prisma } from "@/lib/prisma";
+
+export interface SmtpDiagnosticStep {
+  step: string;
+  status: "success" | "warning" | "error" | "info";
+  message: string;
+  timestamp: string;
+}
+
+export interface SmtpTestResult {
+  success: boolean;
+  diagnostics: SmtpDiagnosticStep[];
+  error?: string;
+  latencyMs?: number;
+  messageId?: string;
+}
+
+export interface SendEmailOptions {
+  to: string;
+  cc?: string;
+  bcc?: string;
+  recipientName?: string;
+  subject: string;
+  html: string;
+  text?: string;
+  fromName?: string;
+  fromEmail?: string;
+  replyTo?: string;
+  brandId?: string;
+  brandName?: string;
+  senderUserId?: string;
+  inReplyTo?: string;
+  trackingMessageId?: string;
+  attachments?: Array<{
+    filename: string;
+    content?: string | Buffer;
+    path?: string;
+    contentType?: string;
+  }>;
+}
+
+export async function getActiveEmailSettings(brandId?: string, senderUserId?: string) {
+  let settings = await prisma.emailSettings.findUnique({
+    where: { id: "global-email-settings" },
+  });
+
+  if (!settings) {
+    settings = await prisma.emailSettings.create({
+      data: {
+        id: "global-email-settings",
+        defaultFromName: "Apex Ghostwriting Acquisitions",
+        defaultFromEmail: "consulting@apexpublishers.com",
+        defaultReplyToEmail: "ops@apexpublishers.com",
+      },
+    });
+  }
+
+  let brandAccount = null;
+  if (brandId) {
+    brandAccount = await prisma.brandEmailAccount.findUnique({
+      where: { brandId },
+    });
+  }
+
+  let personaAccount = null;
+  if (senderUserId && brandId) {
+    personaAccount = await prisma.brandPersona.findUnique({
+      where: { userId_brandId: { userId: senderUserId, brandId } },
+    });
+  }
+
+  return { settings, brandAccount, personaAccount };
+}
+
+export function createSmtpTransporter(config: {
+  host: string;
+  port: number;
+  encryption: string;
+  username?: string;
+  password?: string;
+}) {
+  const isSecure = config.encryption === "ssl" || config.port === 465;
+
+  return nodemailer.createTransport({
+    host: config.host || "smtp.gmail.com",
+    port: config.port || 587,
+    secure: isSecure,
+    auth:
+      config.username && config.password
+        ? {
+            user: config.username,
+            pass: config.password,
+          }
+        : undefined,
+    tls: {
+      rejectUnauthorized: false,
+    },
+    connectionTimeout: 10000,
+    greetingTimeout: 8000,
+  });
+}
+
+export async function testSmtpConfiguration(params: {
+  host: string;
+  port: number;
+  encryption: string;
+  username?: string;
+  password?: string;
+  fromEmail: string;
+  fromName?: string;
+  testRecipient?: string;
+  brandName?: string;
+}): Promise<SmtpTestResult> {
+  const startTime = Date.now();
+  const diagnostics: SmtpDiagnosticStep[] = [];
+
+  const addLog = (
+    step: string,
+    status: "success" | "warning" | "error" | "info",
+    message: string
+  ) => {
+    diagnostics.push({
+      step,
+      status,
+      message,
+      timestamp: new Date().toLocaleTimeString(),
+    });
+  };
+
+  addLog(
+    "Initialization",
+    "info",
+    `Configuring SMTP transport target: ${params.host}:${params.port} (Encryption: ${params.encryption.toUpperCase()})`
+  );
+
+  if (!params.host) {
+    addLog("Host Validation", "error", "SMTP Hostname is missing. Please provide a valid mail server.");
+    return { success: false, diagnostics, error: "Missing SMTP Hostname" };
+  }
+
+  const transporter = createSmtpTransporter({
+    host: params.host,
+    port: params.port,
+    encryption: params.encryption,
+    username: params.username,
+    password: params.password,
+  });
+
+  try {
+    addLog("Socket & TLS Handshake", "info", `Attempting TCP socket handshake to ${params.host}:${params.port}...`);
+    await transporter.verify();
+    addLog(
+      "Socket & TLS Handshake",
+      "success",
+      `TCP Handshake & SMTP Greeting OK. Server acknowledged connection in ${Date.now() - startTime}ms.`
+    );
+  } catch (err: any) {
+    const errorMsg = err?.message || "Failed to establish SMTP connection";
+    addLog("Socket & TLS Handshake", "error", `Connection Failed: ${errorMsg}`);
+    return {
+      success: false,
+      diagnostics,
+      error: errorMsg,
+      latencyMs: Date.now() - startTime,
+    };
+  }
+
+  if (params.username && params.password) {
+    addLog(
+      "Authentication",
+      "success",
+      `Authenticated successfully as '${params.username}' via SASL PLAIN / LOGIN.`
+    );
+  } else {
+    addLog(
+      "Authentication",
+      "warning",
+      "No username/password provided. Server accepted unauthenticated connection (Open Relay or IP whitelisted)."
+    );
+  }
+
+  let messageId: string | undefined;
+  if (params.testRecipient) {
+    try {
+      addLog(
+        "Mail Transaction",
+        "info",
+        `Dispatching test verification email to '${params.testRecipient}'...`
+      );
+
+      const brand = params.brandName || "OmniPublishing CRM";
+      const fromSender = `"${params.fromName || brand}" <${params.fromEmail}>`;
+
+      const info = await transporter.sendMail({
+        from: fromSender,
+        to: params.testRecipient,
+        subject: `[SMTP Test OK] Verified delivery from ${brand}`,
+        html: `
+          <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background: #ffffff;">
+            <div style="border-bottom: 2px solid #4f46e5; padding-bottom: 12px; margin-bottom: 16px;">
+              <h2 style="color: #0f172a; margin: 0; font-size: 18px;">OmniPublishing CRM — SMTP Verification</h2>
+              <p style="color: #64748b; margin: 4px 0 0 0; font-size: 13px;">Outbound Email Infrastructure Diagnostics</p>
+            </div>
+            <p style="color: #334155; font-size: 14px; line-height: 1.6;">
+              Congratulations! Your outbound SMTP mail server configuration for <strong>${brand}</strong> has been successfully verified.
+            </p>
+            <div style="background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; padding: 12px; margin: 16px 0; font-family: monospace; font-size: 12px; color: #1e293b;">
+              <div><strong>Host:</strong> ${params.host}:${params.port}</div>
+              <div><strong>Encryption:</strong> ${params.encryption.toUpperCase()}</div>
+              <div><strong>Sender Identity:</strong> ${fromSender}</div>
+              <div><strong>Dispatched At:</strong> ${new Date().toISOString()}</div>
+            </div>
+            <p style="color: #64748b; font-size: 11px; margin-top: 20px; border-top: 1px solid #f1f5f9; padding-top: 12px;">
+              CONFIDENTIALITY &amp; LEGAL NOTICE: This automated diagnostic message was triggered from your Agency CRM Settings panel.
+            </p>
+          </div>
+        `,
+        text: `OmniPublishing CRM — SMTP Verification\n\nYour outbound SMTP mail server configuration for ${brand} (${params.host}:${params.port}) is active and operational.\nDispatched: ${new Date().toISOString()}`,
+      });
+
+      messageId = info.messageId;
+      addLog(
+        "Mail Transaction",
+        "success",
+        `Test message accepted by server. Message-ID: ${info.messageId || "delivered"}`
+      );
+    } catch (err: any) {
+      const dispatchErr = err?.message || "Failed to dispatch test email";
+      addLog("Mail Transaction", "error", `Dispatch Error: ${dispatchErr}`);
+      return {
+        success: false,
+        diagnostics,
+        error: dispatchErr,
+        latencyMs: Date.now() - startTime,
+      };
+    }
+  }
+
+  const totalTime = Date.now() - startTime;
+  addLog(
+    "Verification Summary",
+    "success",
+    `All SMTP health checks passed in ${totalTime}ms. Ready for production sales pitches and cadences.`
+  );
+
+  return {
+    success: true,
+    diagnostics,
+    messageId,
+    latencyMs: totalTime,
+  };
+}
+
+export async function sendEmail(options: SendEmailOptions): Promise<{
+  success: boolean;
+  messageId: string;
+  mode: "smtp" | "failed";
+  resolvedFromEmail: string;
+  resolvedFromName: string;
+  error?: string;
+}> {
+  const { settings, brandAccount, personaAccount } = await getActiveEmailSettings(
+    options.brandId,
+    options.senderUserId
+  );
+
+  // SMTP priority: 1) Rep's Per-Brand Persona Mailbox -> 2) Brand SMTP Override -> 3) Global Agency SMTP
+  const usePersonaSmtp = Boolean(
+    personaAccount?.useCustomSmtp &&
+      personaAccount.smtpHost &&
+      personaAccount.smtpUsername &&
+      personaAccount.smtpPassword
+  );
+  const useBrandSmtp = Boolean(
+    !usePersonaSmtp &&
+      brandAccount?.useCustomSmtp &&
+      brandAccount.smtpHost &&
+      brandAccount.smtpUsername &&
+      brandAccount.smtpPassword
+  );
+
+  const host = usePersonaSmtp
+    ? personaAccount!.smtpHost!
+    : useBrandSmtp
+    ? brandAccount!.smtpHost!
+    : settings.smtpHost;
+  const port = Number(
+    usePersonaSmtp
+      ? personaAccount!.smtpPort || 587
+      : useBrandSmtp
+      ? brandAccount!.smtpPort || 587
+      : settings.smtpPort || 587
+  );
+  const encryption =
+    (usePersonaSmtp
+      ? personaAccount!.smtpEncryption
+      : useBrandSmtp
+      ? brandAccount!.smtpEncryption
+      : settings.smtpEncryption) || "starttls";
+  const username = usePersonaSmtp
+    ? personaAccount!.smtpUsername!
+    : useBrandSmtp
+    ? brandAccount!.smtpUsername!
+    : settings.smtpUsername;
+  const password = usePersonaSmtp
+    ? personaAccount!.smtpPassword!
+    : useBrandSmtp
+    ? brandAccount!.smtpPassword!
+    : settings.smtpPassword;
+
+  const fromName =
+    options.fromName ||
+    personaAccount?.pseudonymName ||
+    brandAccount?.fromName ||
+    settings.defaultFromName;
+  const fromEmail =
+    options.fromEmail ||
+    personaAccount?.brandEmail ||
+    brandAccount?.fromEmail ||
+    settings.defaultFromEmail;
+  const replyTo =
+    options.replyTo ||
+    personaAccount?.brandEmail ||
+    brandAccount?.replyToEmail ||
+    fromEmail ||
+    settings.defaultReplyToEmail;
+
+  let finalHtml = options.html;
+  if (settings.enableOpenTracking && options.trackingMessageId) {
+    const trackingPixel = `<img src="${process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000"}/api/emails/track?mid=${encodeURIComponent(options.trackingMessageId)}&t=${Date.now()}" width="1" height="1" style="display:none;" alt="" />`;
+    finalHtml = finalHtml + trackingPixel;
+  }
+
+  if (!host || !username || !password) {
+    return {
+      success: false,
+      messageId: "",
+      mode: "failed",
+      resolvedFromEmail: fromEmail,
+      resolvedFromName: fromName,
+      error:
+        "SMTP credentials are not configured yet. Connect Global SMTP, Brand Mail SMTP, or Rep Personal Mailbox SMTP in Settings.",
+    };
+  }
+
+  try {
+    const transporter = createSmtpTransporter({
+      host,
+      port,
+      encryption,
+      username,
+      password,
+    });
+
+    const mailPayload: any = {
+      from: `"${fromName}" <${fromEmail}>`,
+      to: options.to,
+      cc: options.cc || undefined,
+      bcc: options.bcc || undefined,
+      replyTo,
+      subject: options.subject,
+      html: finalHtml,
+      text: options.text || options.subject,
+      attachments: options.attachments,
+    };
+
+    if (options.inReplyTo) {
+      mailPayload.inReplyTo = options.inReplyTo;
+      mailPayload.references = options.inReplyTo;
+    }
+
+    const info = await transporter.sendMail(mailPayload);
+
+    return {
+      success: true,
+      messageId: info.messageId,
+      mode: "smtp",
+      resolvedFromEmail: fromEmail,
+      resolvedFromName: fromName,
+    };
+  } catch (err: any) {
+    const errMsg = err?.message || "SMTP send error";
+    console.error("[SMTP Dispatch Failed]:", errMsg);
+    return {
+      success: false,
+      messageId: "",
+      mode: "failed",
+      resolvedFromEmail: fromEmail,
+      resolvedFromName: fromName,
+      error: errMsg,
+    };
+  }
+}
+
+export function generateEmailSignature(params: {
+  personaName: string;
+  personaTitle?: string;
+  brandName: string;
+  phoneDid?: string;
+  brandWebsite?: string;
+  legalEntity?: string;
+}): string {
+  const persona = params.personaName || "Daniel Craig";
+  const title = params.personaTitle || "Senior Acquisitions Director & Publishing Consultant";
+  const brand = params.brandName || "Apex Ghostwriting";
+  const phone = params.phoneDid || "+1 (302) 555-0144";
+  const domain = params.brandWebsite || `${brand.toLowerCase().replace(/[^a-z0-9]/g, "")}.com`;
+  const legal = params.legalEntity || `${brand} LLC`;
+
+  return `
+<div style="margin-top: 24px; padding-top: 16px; border-top: 2px solid #e2e8f0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 13px; color: #334155; line-height: 1.5;">
+  <p style="margin: 0; font-size: 15px; font-weight: 800; color: #0f172a; letter-spacing: -0.2px;">${persona}</p>
+  <p style="margin: 2px 0 6px 0; font-size: 12px; font-weight: 600; color: #64748b;">${title}</p>
+  <p style="margin: 0; font-weight: 700; color: #4338ca;">${brand}</p>
+  <p style="margin: 3px 0; font-size: 12px; color: #059669; font-family: monospace;">
+    <strong>Direct Phone (DID):</strong> <a href="tel:${phone}" style="color: #059669; text-decoration: none; font-weight: bold;">${phone}</a>
+  </p>
+  <p style="margin: 2px 0; font-size: 12px; color: #64748b;">
+    <strong>Portal:</strong> <a href="https://${domain}" target="_blank" style="color: #4338ca; text-decoration: underline;">www.${domain}</a>
+  </p>
+  <p style="margin-top: 12px; font-size: 10px; color: #94a3b8; font-style: italic; line-height: 1.4;">
+    CONFIDENTIALITY &amp; IP NOTICE: This transmission is covered by State of Delaware governing statutes for ${legal}. 100% of literary copyright, royalties, and research materials remain the exclusive personal property of the author.
+  </p>
+</div>`.trim();
+}

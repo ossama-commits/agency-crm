@@ -1,0 +1,91 @@
+import { NextRequest, NextResponse } from "next/server";
+import { prisma } from "@/lib/prisma";
+import { getSessionUser } from "@/lib/auth";
+import { sanitizePackageItems, sumPackageItems, type PackageLineItem } from "@/types/packages";
+
+function mapDbPackage(pkg: any) {
+  let items: PackageLineItem[] = [];
+  try {
+    items = sanitizePackageItems(JSON.parse(pkg.itemsJson || "[]"));
+  } catch {
+    items = [];
+  }
+  return {
+    ...pkg,
+    items,
+    totalAmount: items.length > 0 ? sumPackageItems(items) : Number(pkg.totalAmount) || 0,
+  };
+}
+
+export async function GET() {
+  try {
+    const sessionUser = await getSessionUser();
+    if (!sessionUser) {
+      return NextResponse.json({ success: false, error: "Unauthorized" }, { status: 401 });
+    }
+
+    const rows = await prisma.salesPackage.findMany({
+      orderBy: { createdAt: "desc" },
+    });
+
+    return NextResponse.json({
+      success: true,
+      packages: rows.map(mapDbPackage),
+    });
+  } catch (error) {
+    return NextResponse.json(
+      { success: false, error: error instanceof Error ? error.message : "Failed to load packages" },
+      { status: 500 }
+    );
+  }
+}
+
+export async function POST(request: NextRequest) {
+  try {
+    const sessionUser = await getSessionUser();
+    if (!sessionUser) {
+      return NextResponse.json({ success: false, error: "Unauthorized" }, { status: 401 });
+    }
+
+    const body = await request.json();
+    const { name, category, brandId, description, items, notes } = body;
+
+    if (!String(name || "").trim()) {
+      return NextResponse.json({ success: false, error: "Package name is required" }, { status: 400 });
+    }
+
+    const cleanItems = sanitizePackageItems(items);
+    if (cleanItems.length === 0) {
+      return NextResponse.json(
+        { success: false, error: "Add at least one service line item" },
+        { status: 400 }
+      );
+    }
+
+    const totalAmount = sumPackageItems(cleanItems);
+
+    const created = await prisma.salesPackage.create({
+      data: {
+        name: String(name).trim(),
+        category: String(category || "Bundle").trim() || "Bundle",
+        brandId: brandId && brandId !== "all" ? String(brandId) : null,
+        description: description ? String(description).trim() : null,
+        itemsJson: JSON.stringify(cleanItems),
+        totalAmount,
+        notes: notes ? String(notes).trim() : null,
+        createdById: sessionUser.id,
+        createdByName: sessionUser.realFullName,
+      },
+    });
+
+    return NextResponse.json({
+      success: true,
+      package: mapDbPackage(created),
+    });
+  } catch (error) {
+    return NextResponse.json(
+      { success: false, error: error instanceof Error ? error.message : "Failed to create package" },
+      { status: 500 }
+    );
+  }
+}

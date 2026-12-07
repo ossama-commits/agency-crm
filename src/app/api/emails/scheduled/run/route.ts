@@ -1,0 +1,173 @@
+import { NextRequest, NextResponse } from "next/server";
+import { readFile } from "fs/promises";
+import path from "path";
+import { prisma } from "@/lib/prisma";
+import { sendEmail } from "@/lib/email";
+import { wsHub } from "@/lib/realtime/wsHub";
+
+async function dispatchDueMessages(targetThreadId?: string) {
+  const now = new Date();
+  const whereClause: any = targetThreadId
+    ? { threadId: targetThreadId, status: "queued" }
+    : { status: "queued", scheduledFor: { lte: now } };
+
+  const dueMessages = await prisma.emailMessage.findMany({
+    where: whereClause,
+    include: { thread: true },
+    orderBy: { scheduledFor: "asc" },
+    take: 25,
+  });
+
+  let dispatched = 0;
+  let failed = 0;
+
+  for (const msg of dueMessages) {
+    let meta: any = {};
+    if (msg.scheduledMetaJson) {
+      try {
+        meta = JSON.parse(msg.scheduledMetaJson);
+      } catch {}
+    }
+
+    let rawAttachments: any[] = [];
+    if (msg.attachmentsJson) {
+      try {
+        rawAttachments = JSON.parse(msg.attachmentsJson);
+      } catch {}
+    }
+
+    const smtpAttachments: Array<{ filename: string; content?: string | Buffer; contentType?: string }> = [];
+    for (const a of rawAttachments) {
+      if (!a) continue;
+      const filename = a.name || a.filename || "attachment";
+      if (typeof a.dataUrl === "string" && a.dataUrl.includes("base64,")) {
+        const [dataHeader, b64] = a.dataUrl.split("base64,");
+        const mime = dataHeader.match(/data:([^;]+)/)?.[1] || a.type || undefined;
+        smtpAttachments.push({ filename, content: Buffer.from(b64, "base64"), contentType: mime });
+      } else if (typeof a.fileUrl === "string" && a.fileUrl.includes("/uploads/")) {
+        try {
+          const safeFile = path.basename(a.fileUrl);
+          const diskBuf = await readFile(path.join(process.cwd(), "public", "uploads", safeFile));
+          smtpAttachments.push({ filename, content: diskBuf, contentType: a.type || undefined });
+        } catch {}
+      }
+    }
+
+    const compactAttachments = rawAttachments.map((a) => ({
+      name: a.name || a.filename || "attachment",
+      size: a.size || "File",
+      type: a.type,
+      fileUrl: a.fileUrl || undefined,
+      isOfficial: Boolean(a.isOfficial),
+    }));
+
+    const dispatch = await sendEmail({
+      to: msg.recipientEmail,
+      cc: meta.cc,
+      bcc: meta.bcc,
+      recipientName: msg.recipientName,
+      subject: msg.subject,
+      html: msg.bodyHtml,
+      fromName: meta.fromName || msg.senderName,
+      fromEmail: meta.fromEmail || msg.senderEmail,
+      replyTo: meta.replyTo || meta.fromEmail || msg.senderEmail,
+      brandId: meta.brandId || msg.thread.brandId || undefined,
+      brandName: meta.brandName || msg.thread.brandName,
+      senderUserId: meta.senderUserId,
+      inReplyTo: meta.inReplyTo,
+      trackingMessageId: msg.id,
+      attachments: smtpAttachments.length > 0 ? smtpAttachments : undefined,
+    });
+
+    if (dispatch.success) {
+      dispatched++;
+      await prisma.emailMessage.update({
+        where: { id: msg.id },
+        data: {
+          status: "delivered",
+          messageId: dispatch.messageId,
+          sentAt: new Date(),
+          scheduledMetaJson: null,
+          attachmentsJson: compactAttachments.length > 0 ? JSON.stringify(compactAttachments) : null,
+        },
+      });
+      await prisma.emailThread.update({
+        where: { id: msg.threadId },
+        data: { folder: "sent", lastMessageAt: new Date() },
+      });
+
+      const resolvedLeadId = msg.thread.leadId;
+      if (resolvedLeadId) {
+        await prisma.leadInteraction.create({
+          data: {
+            leadId: resolvedLeadId,
+            type: "email_sent",
+            direction: "outbound",
+            channel: "Email",
+            summary: `Scheduled Email Sent: ${msg.subject}`,
+            details: msg.thread.snippet || null,
+            outcome: `Delivered (${meta.fromEmail || msg.senderEmail})`,
+            brandId: msg.thread.brandId || null,
+            brandName: msg.thread.brandName || null,
+            pseudonym: msg.senderName || msg.thread.closerPersona || null,
+            actorName: meta.actorName || msg.senderName,
+            occurredAt: new Date(),
+          },
+        });
+        try {
+          wsHub.broadcastToRoom("reps_floor", "lead:updated", { leadId: resolvedLeadId });
+        } catch {}
+      }
+    } else {
+      failed++;
+      await prisma.emailMessage.update({
+        where: { id: msg.id },
+        data: {
+          status: "failed",
+          scheduledMetaJson: JSON.stringify({ ...meta, lastError: dispatch.error }),
+        },
+      });
+    }
+  }
+
+  return { checked: dueMessages.length, dispatched, failed };
+}
+
+export async function GET() {
+  try {
+    const summary = await dispatchDueMessages();
+    return NextResponse.json({ success: true, ...summary });
+  } catch (error) {
+    return NextResponse.json(
+      { success: false, error: error instanceof Error ? error.message : "Scheduler run failed" },
+      { status: 500 }
+    );
+  }
+}
+
+export async function POST(request: NextRequest) {
+  try {
+    const body = await request.json().catch(() => ({}));
+    const { threadId, action } = body;
+
+    if (action === "cancel" && threadId) {
+      await prisma.emailMessage.updateMany({
+        where: { threadId, status: "queued" },
+        data: { status: "draft", scheduledFor: null, scheduledMetaJson: null },
+      });
+      await prisma.emailThread.update({
+        where: { id: threadId },
+        data: { folder: "drafts", lastMessageAt: new Date() },
+      });
+      return NextResponse.json({ success: true, cancelled: true });
+    }
+
+    const summary = await dispatchDueMessages(threadId || undefined);
+    return NextResponse.json({ success: true, ...summary });
+  } catch (error) {
+    return NextResponse.json(
+      { success: false, error: error instanceof Error ? error.message : "Scheduled send failed" },
+      { status: 500 }
+    );
+  }
+}

@@ -1,0 +1,33 @@
+import { NextRequest, NextResponse } from "next/server";
+import { prisma } from "@/lib/prisma";
+
+const PIXEL_GIF = Buffer.from(
+  "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+  "base64"
+);
+
+export async function GET(request: NextRequest) {
+  const mid = request.nextUrl.searchParams.get("mid");
+
+  if (mid) {
+    try {
+      await prisma.emailMessage.update({
+        where: { id: mid },
+        data: {
+          status: "opened",
+          openCount: { increment: 1 },
+        },
+      });
+    } catch {
+      // Never break pixel response
+    }
+  }
+
+  return new NextResponse(PIXEL_GIF, {
+    status: 200,
+    headers: {
+      "Content-Type": "image/gif",
+      "Cache-Control": "no-store, no-cache, must-revalidate, proxy-revalidate",
+    },
+  });
+}

@@ -1,0 +1,1082 @@
+import { NextRequest, NextResponse } from "next/server";
+import { readFile } from "fs/promises";
+import path from "path";
+import { prisma } from "@/lib/prisma";
+import { getSessionUser } from "@/lib/auth";
+import { sendEmail, getActiveEmailSettings } from "@/lib/email";
+import { wsHub } from "@/lib/realtime/wsHub";
+import { resolveSessionActorLabel } from "@/lib/repIdentity";
+import {
+  resolveStructuredAttribution,
+  recordLeadInteraction,
+  recordLeadLifecycleEvent,
+} from "@/lib/interactionLogger";
+import {
+  summarizeManualTranscript,
+  syncInteractionToChatSummary,
+} from "@/lib/chatSummarizer";
+import {
+  personalizeCampaignEmailForLead,
+  generateAiPersonalizedEmailForLead,
+} from "@/lib/emailAi";
+import { evaluateLeadTimeWindow } from "@/utils/timezoneWindow";
+import { renderCampaignTextTokens } from "@/utils/campaignSegmentation";
+
+/** Resolve simple spintax blocks like {Hi|Hello|Hey} deterministically per index */
+function resolveSpintax(text: string, seed = 0): string {
+  return text.replace(/\{([^{}|]+\|[^{}]+)\}/g, (_match, group) => {
+    const parts = String(group).split("|");
+    return parts[seed % parts.length] || parts[0];
+  });
+}
+
+function renderMergeTags(
+  template: string,
+  lead: any,
+  closerPersona: string,
+  closerDid?: string | null,
+  ctaLink?: string | null,
+  seed = 0,
+  brandName?: string | null
+): string {
+  if (!template) return "";
+  const replaced = renderCampaignTextTokens(template, lead, closerPersona, {
+    brandName,
+    closerDid,
+    ctaLink,
+  });
+  return resolveSpintax(replaced, seed);
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+async function resolveCampaignAttachments(rawAttachments: any): Promise<{
+  smtpAttachments: Array<{ filename: string; content?: string | Buffer; contentType?: string }>;
+  dbAttachmentsMeta: Array<{ name: string; size: string; type?: string; fileUrl?: string; isOfficial: boolean }>;
+}> {
+  const list = Array.isArray(rawAttachments) ? rawAttachments : [];
+  const smtpAttachments: Array<{ filename: string; content?: string | Buffer; contentType?: string }> = [];
+  for (const a of list) {
+    if (!a) continue;
+    const filename = a.name || a.filename || "attachment";
+    if (typeof a.dataUrl === "string" && a.dataUrl.includes("base64,")) {
+      const [meta, b64] = a.dataUrl.split("base64,");
+      const mime = meta.match(/data:([^;]+)/)?.[1] || a.type || undefined;
+      smtpAttachments.push({ filename, content: Buffer.from(b64, "base64"), contentType: mime });
+    } else if (typeof a.fileUrl === "string" && a.fileUrl.includes("/uploads/")) {
+      try {
+        const safeFile = path.basename(a.fileUrl);
+        const diskBuf = await readFile(path.join(process.cwd(), "public", "uploads", safeFile));
+        smtpAttachments.push({ filename, content: diskBuf, contentType: a.type || undefined });
+      } catch {}
+    } else if (a.content) {
+      smtpAttachments.push({ filename, content: a.content, contentType: a.type || undefined });
+    }
+  }
+  const dbAttachmentsMeta = list.map((a) => ({
+    name: a.name || a.filename || "attachment",
+    size: a.size || "File",
+    type: a.type,
+    fileUrl: a.fileUrl || undefined,
+    isOfficial: Boolean(a.isOfficial),
+  }));
+  return { smtpAttachments, dbAttachmentsMeta };
+}
+
+function buildEmailHtml(params: {
+  bodyText: string;
+  brandName: string;
+  closerPersona: string;
+  openPixelUrl?: string;
+  unsubscribeUrl?: string;
+}): string {
+  const isRichHtml = /<[a-z][\s\S]*>/i.test(params.bodyText);
+  const formattedBody = isRichHtml
+    ? params.bodyText
+    : escapeHtml(params.bodyText).replace(/\n/g, "<br/>");
+
+  const footer = params.unsubscribeUrl
+    ? `<div style="margin-top:24px;padding-top:12px;border-top:1px solid #e2e8f0;font-size:11px;color:#64748b;">Sent on behalf of ${escapeHtml(params.brandName)}. <a href="${escapeHtml(params.unsubscribeUrl)}" style="color:#475569;text-decoration:underline;">Unsubscribe from campaign updates</a></div>`
+    : "";
+
+  const pixel = params.openPixelUrl
+    ? `<img src="${escapeHtml(params.openPixelUrl)}" width="1" height="1" alt="" style="display:none;" />`
+    : "";
+
+  return `<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.65;color:#0f172a;">
+    ${formattedBody}
+    ${footer}
+    ${pixel}
+  </div>`;
+}
+
+export async function POST(
+  request: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  try {
+    const sessionUser = await getSessionUser();
+    if (!sessionUser) {
+      return NextResponse.json({ success: false, error: "Unauthorized" }, { status: 401 });
+    }
+
+    const { id } = await params;
+    const campaign = await prisma.outreachCampaign.findUnique({
+      where: { id },
+      include: { category: true },
+    });
+
+    if (!campaign) {
+      return NextResponse.json({ success: false, error: "Campaign not found" }, { status: 404 });
+    }
+
+    const body = await request.json().catch(() => ({}));
+    const {
+      action,
+      leadIds: requestedLeadIds,
+      callOutcome,
+      callNotes,
+      callDurationSec,
+      sentiment,
+      objectionCategory,
+      campaignSegment,
+      promoteToFollowups,
+      callbackAt,
+      callbackTimeOptional,
+      stepNumber = 1,
+      sendTestTo,
+      manualLogId,
+      manualOutcome,
+      manualNotes,
+      manualSentiment,
+      manualObjection,
+      manualPromoteToFollowups,
+      rawTranscript,
+      ignoreTimeWindow,
+      approachingBrandId,
+      approachingBrandName,
+      useAiPerLeadPersonalization,
+      aiCampaignPurpose,
+      approvedDrafts,
+      testSubject,
+      testBodyHtml,
+    } = body;
+
+    const config = campaign.configJson ? JSON.parse(campaign.configJson) : {};
+    const requestedBrandId: string | null =
+      approachingBrandId !== undefined ? approachingBrandId || null : campaign.brandId || null;
+    const requestedBrandRecord = requestedBrandId
+      ? await prisma.brand
+          .findUnique({ where: { id: requestedBrandId }, select: { id: true, name: true } })
+          .catch(() => null)
+      : null;
+    const resolvedCampaignBrandName: string | null =
+      approachingBrandName?.trim() || requestedBrandRecord?.name || null;
+
+    // Manual outcome recording (used when PC dialer / external SMS receives a reply later)
+    if (action === "log_manual_outcome" && manualLogId && manualOutcome) {
+      const existingLog = await prisma.campaignExecutionLog.findUnique({
+        where: { id: manualLogId },
+      });
+      if (!existingLog || existingLog.campaignId !== campaign.id) {
+        return NextResponse.json({ success: false, error: "Execution log not found" }, { status: 404 });
+      }
+      const isOptOut = /stop|opt.?out|unsubscribe|dnc/i.test(manualOutcome);
+      const isPositive = /reply|positive|booked|interested|call me|accepted|proposal|ready to buy|deposit/i.test(manualOutcome);
+
+      await prisma.campaignExecutionLog.update({
+        where: { id: existingLog.id },
+        data: {
+          outcome: manualOutcome,
+          status: isOptOut ? "unsubscribed" : isPositive ? "replied" : existingLog.status,
+        },
+      });
+
+      const lead = await prisma.lead.findUnique({ where: { id: existingLog.leadId } });
+      if (lead) {
+        const attr = await resolveStructuredAttribution({
+          sessionUser,
+          brandId: requestedBrandId || lead.brandId || null,
+          brandName: resolvedCampaignBrandName || lead.brandName || null,
+          explicitPersona: lead.closerPersona,
+        });
+
+        if (isOptOut) {
+          await prisma.lead.update({
+            where: { id: lead.id },
+            data: campaign.channel === "email" ? { emailOptOut: true } : { smsOptOut: true },
+          });
+        }
+        if (manualPromoteToFollowups) {
+          await prisma.lead.update({
+            where: { id: lead.id },
+            data: { pipelineStage: "Hot Assigned", campaignCategoryId: null, routingDestination: "myself" },
+          });
+          await recordLeadLifecycleEvent({
+            leadId: lead.id,
+            eventType: "stage_changed",
+            channel: "Campaigns",
+            title: `Moved to Follow-ups from ${campaign.name}`,
+            details: `Promoted after outcome: ${manualOutcome}`,
+            outcome: "Hot Assigned",
+            brandName: lead.brandName || attr.brandName,
+            repRealName: attr.repRealName,
+            pseudonym: attr.pseudonym,
+            actorName: attr.actorName,
+            occurredAt: new Date(),
+            skipBroadcast: true,
+          });
+        }
+        const cleanRawTranscript = typeof rawTranscript === "string" ? rawTranscript.trim() : "";
+        let aiSmsSummary: Awaited<ReturnType<typeof summarizeManualTranscript>> | null = null;
+        if (cleanRawTranscript) {
+          aiSmsSummary = await summarizeManualTranscript({
+            channel: campaign.channel === "email" ? "Email" : "Text / SMS",
+            brandName: attr.brandName || lead.brandName,
+            authorName: lead.authorName,
+            repName: attr.actorName,
+            direction: "inbound",
+            outcome: manualOutcome,
+            notes: manualNotes?.trim() || null,
+            rawTranscript: cleanRawTranscript,
+          });
+        }
+        const aiSmsDetails = [
+          aiSmsSummary?.points?.length ? aiSmsSummary.points.map((p) => `• ${p}`).join("\n") : null,
+          manualNotes?.trim() || null,
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+
+        const smsSummaryHeadline = aiSmsSummary?.title
+          ? `[Campaign: ${campaign.name}] ${aiSmsSummary.title}`
+          : `[Campaign: ${campaign.name}] Outcome Logged: ${manualOutcome}`;
+
+        const smsInteraction = await recordLeadInteraction({
+          leadId: lead.id,
+          type: campaign.channel === "email" ? "email_received" : "sms_inbound",
+          direction: "inbound",
+          channel: campaign.channel === "email" ? "Email" : "Text / SMS",
+          summary: smsSummaryHeadline,
+          details: aiSmsDetails || null,
+          outcome: manualOutcome,
+          sentiment:
+            manualSentiment?.trim() ||
+            (isPositive
+              ? "Warm — Interested & Engaged"
+              : isOptOut
+              ? "Cold / Uninterested / Price Blocked"
+              : "Neutral — Exploring / Undecided"),
+          objectionCategory: manualObjection?.trim() || null,
+          campaignSegment: campaign.category?.name || "Unassigned",
+          campaignName: campaign.name,
+          brandId: attr.brandId,
+          brandName: attr.brandName || lead.brandName,
+          repRealName: attr.repRealName,
+          pseudonym: attr.pseudonym,
+          actorName: attr.actorName,
+          rawTranscript: cleanRawTranscript || null,
+          aiSummaryPointsJson: aiSmsSummary?.points?.length
+            ? JSON.stringify(aiSmsSummary.points)
+            : null,
+          occurredAt: new Date(),
+        });
+
+        if (aiSmsSummary?.points?.length) {
+          await syncInteractionToChatSummary({
+            lead,
+            interaction: {
+              id: smsInteraction.id,
+              channel: campaign.channel === "email" ? "Email" : "Text / SMS",
+              direction: "inbound",
+              summary: smsSummaryHeadline,
+              outcome: manualOutcome,
+              brandId: attr.brandId,
+              brandName: attr.brandName || lead.brandName,
+              repRealName: attr.repRealName,
+              pseudonym: attr.pseudonym,
+              occurredAt: smsInteraction.occurredAt,
+              rawTranscript: cleanRawTranscript,
+            },
+            title: aiSmsSummary.title,
+            points: aiSmsSummary.points,
+            aiModel: aiSmsSummary.aiModel,
+          }).catch(() => {});
+        }
+      }
+
+      if (isPositive) {
+        await prisma.outreachCampaign.update({
+          where: { id: campaign.id },
+          data: { repliedOrPositiveCount: { increment: 1 } },
+        });
+      }
+
+      return NextResponse.json({ success: true, updatedLogId: existingLog.id });
+    }
+
+    // Send a single preview/test email without logging against real leads
+    if (action === "send_test_email" && sendTestTo) {
+      const sampleLead =
+        (await prisma.lead.findFirst({
+          where: {
+            pipelineStage: { in: ["Campaigns", "Newly Claimed"] },
+            campaignCategoryId: campaign.categoryId ?? null,
+          },
+          include: { books: true },
+        })) || {
+          authorName: "Sample Author",
+          phoneNumber: "+1 (555) 123-4567",
+          emailAddress: "sample.author@example.com",
+          referenceNumber: "APX-48201",
+          isAuthor: true,
+          clientRole: "Direct Author",
+          locationCity: "Austin",
+          locationState: "TX",
+          locationCountry: "United States",
+          timeZone: "CST",
+          genre: "Fiction",
+          brandName: "Publishing Desk",
+          dealValue: 3500,
+          depositRequirement: 750,
+          paymentType: "plan",
+          paymentPlanTenure: "3 Months",
+          paymentPlanMilestones: "50% Upfront / 50% Draft",
+          purchaseIntent: "Ready to Buy",
+          expectedPurchaseDate: new Date().toISOString(),
+          publishingPlatforms: JSON.stringify(["Amazon KDP", "IngramSpark"]),
+          servicesSelected: JSON.stringify(["Developmental Editing", "Cover Design"]),
+          books: [
+            {
+              title: "The Midnight Horizon",
+              genre: "Fiction",
+              publishingPlatforms: JSON.stringify(["Amazon KDP"]),
+            },
+          ],
+        };
+
+      const testBrandId = requestedBrandId || (sampleLead as any).brandId || undefined;
+      const testBrandName =
+        resolvedCampaignBrandName || (sampleLead as any).brandName || "Publishing Desk";
+
+      const { settings, brandAccount, personaAccount } = await getActiveEmailSettings(
+        testBrandId,
+        sessionUser.id
+      );
+      const persona =
+        personaAccount?.pseudonymName ||
+        (sessionUser.westernPersonaName && sessionUser.westernPersonaName !== "Pending Assignment"
+          ? sessionUser.westernPersonaName
+          : null) ||
+        sessionUser.realFullName;
+      const did = personaAccount?.virtualPhoneDid || sessionUser.virtualPhoneDid || "+1 (302) 555-0100";
+
+      let resolvedTestSubject = testSubject
+        ? String(testSubject)
+        : renderMergeTags(
+            config.subject || (config.emailMode === "ai_personalized" ? `Following up with ${sampleLead.authorName}` : "Campaign Test"),
+            sampleLead,
+            persona,
+            did,
+            null,
+            0,
+            testBrandName
+          );
+      let resolvedTestBody = testBodyHtml
+        ? String(testBodyHtml)
+        : config.emailMode === "ai_personalized" && !config.body
+        ? ""
+        : renderMergeTags(
+            config.body || "Test preview body",
+            sampleLead,
+            persona,
+            did,
+            null,
+            0,
+            testBrandName
+          );
+
+      if (!testBodyHtml && config.emailMode === "ai_personalized" && "id" in sampleLead && sampleLead.id) {
+        try {
+          const aiSample = await generateAiPersonalizedEmailForLead({
+            leadId: String(sampleLead.id),
+            purpose: String(aiCampaignPurpose || config.aiPurpose || ""),
+            tone: config.aiTone || "consultative",
+            length: config.aiLength || "standard",
+            brandName: testBrandName,
+            repName: persona,
+            campaignName: campaign.name,
+          });
+          resolvedTestSubject = aiSample.subject;
+          resolvedTestBody = aiSample.bodyHtml;
+        } catch {}
+      }
+
+      const subject = `[TEST] ${resolvedTestSubject}`;
+      const html = buildEmailHtml({
+        bodyText: resolvedTestBody || "<p>AI personalized email test preview.</p>",
+        brandName: testBrandName,
+        closerPersona: persona,
+      });
+
+      const { smtpAttachments: testAttachments } = await resolveCampaignAttachments(config.attachments);
+      const fromEmail =
+        personaAccount?.brandEmail ||
+        brandAccount?.fromEmail ||
+        settings.defaultFromEmail ||
+        "consulting@apexpublishers.com";
+      const dispatch = await sendEmail({
+        to: String(sendTestTo).trim(),
+        recipientName: "CRM Test Preview",
+        subject,
+        html,
+        fromName: persona,
+        fromEmail,
+        replyTo: personaAccount?.brandEmail || brandAccount?.replyToEmail || fromEmail,
+        brandId: testBrandId,
+        senderUserId: sessionUser.id,
+        attachments: testAttachments.length > 0 ? testAttachments : undefined,
+      });
+
+      if (!dispatch.success) {
+        return NextResponse.json(
+          { success: false, error: dispatch.error || "SMTP send failed" },
+          { status: 400 }
+        );
+      }
+
+      return NextResponse.json({
+        success: true,
+        testSentTo: sendTestTo,
+        mode: dispatch.mode,
+        fromEmail: dispatch.resolvedFromEmail,
+      });
+    }
+
+    // Fetch target leads in this campaign's category (Brand selects which brand we approach FROM, not filter)
+    const whereClause: any = {
+      pipelineStage: { in: ["Campaigns", "Newly Claimed"] },
+      campaignCategoryId: campaign.categoryId ?? null,
+    };
+    if (Array.isArray(requestedLeadIds) && requestedLeadIds.length > 0) {
+      whereClause.id = { in: requestedLeadIds };
+    }
+    if (sessionUser.role !== "owner" && sessionUser.role !== "sales_lead") {
+      whereClause.closerId = sessionUser.id;
+    }
+
+    const leads = await prisma.lead.findMany({
+      where: whereClause,
+      include: { books: true },
+    });
+
+    if (leads.length === 0) {
+      return NextResponse.json(
+        { success: false, error: "No eligible leads found in this category to execute campaign on." },
+        { status: 400 }
+      );
+    }
+
+    const userPersonas = await prisma.brandPersona.findMany({
+      where: { userId: sessionUser.id },
+    });
+    const personaByBrand = new Map(userPersonas.map((p) => [p.brandId, p]));
+
+    const approvedDraftMap = new Map<string, { subject: string; bodyHtml: string }>();
+    if (Array.isArray(approvedDrafts)) {
+      for (const d of approvedDrafts) {
+        if (d && typeof d.leadId === "string" && d.subject && d.bodyHtml) {
+          approvedDraftMap.set(d.leadId, {
+            subject: String(d.subject),
+            bodyHtml: String(d.bodyHtml),
+          });
+        }
+      }
+    }
+
+    const results: any[] = [];
+    let executedNow = 0;
+    let positiveOrDelivered = 0;
+    let repliedOrPositive = 0;
+
+    for (let idx = 0; idx < leads.length; idx++) {
+      const lead = leads[idx];
+      const effectiveBrandId = requestedBrandId || lead.brandId || null;
+      const effectiveBrandName =
+        resolvedCampaignBrandName || lead.brandName || "Publishing Desk";
+
+      const bp = effectiveBrandId ? personaByBrand.get(effectiveBrandId) : undefined;
+      const customerPersona =
+        bp?.pseudonymName ||
+        (sessionUser.westernPersonaName && sessionUser.westernPersonaName !== "Pending Assignment"
+          ? sessionUser.westernPersonaName
+          : null) ||
+        lead.closerPersona ||
+        sessionUser.realFullName;
+      const closerDid = bp?.virtualPhoneDid || sessionUser.virtualPhoneDid || "+1 (302) 555-0100";
+      const actorDisplayLabel = await resolveSessionActorLabel(
+        sessionUser,
+        effectiveBrandId,
+        customerPersona
+      );
+
+      // ---------------- EMAIL CAMPAIGN (MINIMALIST) ----------------
+      if (campaign.channel === "email") {
+        if (lead.emailOptOut) {
+          results.push({ leadId: lead.id, status: "skipped", reason: "Unsubscribed" });
+          continue;
+        }
+
+        const toEmail = lead.emailAddress?.trim();
+        if (!toEmail || !toEmail.includes("@")) {
+          await prisma.campaignExecutionLog.create({
+            data: {
+              campaignId: campaign.id,
+              leadId: lead.id,
+              channel: "email",
+              status: "skipped",
+              stepNumber: 1,
+              outcome: "Missing valid email address",
+              recipientContact: lead.emailAddress || null,
+              actorName: actorDisplayLabel,
+            },
+          });
+          results.push({ leadId: lead.id, status: "skipped", reason: "Missing email" });
+          continue;
+        }
+
+        let subject = "";
+        let bodyRaw = "";
+
+        const reviewedDraft = approvedDraftMap.get(lead.id);
+        if (reviewedDraft) {
+          subject = reviewedDraft.subject;
+          bodyRaw = reviewedDraft.bodyHtml;
+        } else if (config.emailMode === "ai_personalized") {
+          const personalized = await generateAiPersonalizedEmailForLead({
+            leadId: lead.id,
+            purpose:
+              (typeof aiCampaignPurpose === "string" && aiCampaignPurpose.trim()) ||
+              config.aiPurpose ||
+              "Warmly follow up with this author and invite them to reply.",
+            tone: config.aiTone || "consultative",
+            length: config.aiLength || "standard",
+            brandName: effectiveBrandName,
+            repName: customerPersona,
+            campaignName: campaign.name,
+          });
+          subject = personalized.subject;
+          bodyRaw = personalized.bodyHtml;
+        } else {
+          const rawSubj =
+            config.subject || `Following up regarding {{book_title}} — {{brand_name}}`;
+          const rawBody =
+            config.body ||
+            `Hello {{author_first_name}},\n\nChecking in on your manuscript.\n\nBest,\n{{closer_persona}}`;
+
+          subject = renderMergeTags(
+            rawSubj,
+            lead,
+            customerPersona,
+            closerDid,
+            null,
+            idx,
+            effectiveBrandName
+          );
+          bodyRaw = renderMergeTags(
+            rawBody,
+            lead,
+            customerPersona,
+            closerDid,
+            null,
+            idx,
+            effectiveBrandName
+          );
+
+          if (useAiPerLeadPersonalization) {
+            try {
+              const personalized = await personalizeCampaignEmailForLead({
+                leadId: lead.id,
+                campaignPurpose:
+                  (typeof aiCampaignPurpose === "string" && aiCampaignPurpose.trim()) ||
+                  config.aiPurpose ||
+                  null,
+                renderedSubject: subject,
+                renderedBody: bodyRaw,
+                brandName: effectiveBrandName,
+                repName: customerPersona,
+              });
+              if (personalized.subject) subject = personalized.subject;
+              if (personalized.bodyHtml) bodyRaw = personalized.bodyHtml;
+            } catch (aiErr) {
+              console.warn(
+                `[Campaign Execute] AI per-lead personalization fallback for lead ${lead.id}:`,
+                aiErr
+              );
+            }
+          }
+        }
+
+        const execLog = await prisma.campaignExecutionLog.create({
+          data: {
+            campaignId: campaign.id,
+            leadId: lead.id,
+            channel: "email",
+            status: "sent",
+            variant: "A",
+            stepNumber: 1,
+            outcome: "Dispatching...",
+            recipientContact: toEmail,
+            messagePreview: subject,
+            actorName: actorDisplayLabel,
+          },
+        });
+
+        const htmlBody = buildEmailHtml({
+          bodyText: bodyRaw,
+          brandName: effectiveBrandName,
+          closerPersona: customerPersona,
+        });
+
+        const { settings, brandAccount } = await getActiveEmailSettings(
+          effectiveBrandId || undefined,
+          sessionUser.id
+        );
+        const fromEmail =
+          bp?.brandEmail ||
+          brandAccount?.fromEmail ||
+          settings.defaultFromEmail ||
+          "consulting@apexpublishers.com";
+        const fromName = customerPersona;
+
+        const { smtpAttachments, dbAttachmentsMeta } = await resolveCampaignAttachments(
+          config.attachments
+        );
+
+        const dispatchRes = await sendEmail({
+          to: toEmail,
+          recipientName: lead.authorName,
+          subject,
+          html: htmlBody,
+          fromName,
+          fromEmail,
+          replyTo: bp?.brandEmail || brandAccount?.replyToEmail || fromEmail,
+          brandId: effectiveBrandId || undefined,
+          brandName: effectiveBrandName,
+          senderUserId: sessionUser.id,
+          attachments: smtpAttachments.length > 0 ? smtpAttachments : undefined,
+        });
+
+        if (!dispatchRes.success) {
+          await prisma.campaignExecutionLog.update({
+            where: { id: execLog.id },
+            data: {
+              status: "failed",
+              outcome: dispatchRes.error || "SMTP delivery failed",
+            },
+          });
+          results.push({ leadId: lead.id, status: "failed", reason: dispatchRes.error || "SMTP delivery failed" });
+          continue;
+        }
+
+        const stripSnippet = bodyRaw.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 140);
+        const thread = await prisma.emailThread.create({
+          data: {
+            authorName: lead.authorName,
+            authorEmail: toEmail,
+            authorPhone: lead.phoneNumber || null,
+            brandName: effectiveBrandName,
+            brandId: effectiveBrandId,
+            closerPersona: customerPersona,
+            subject,
+            snippet: stripSnippet,
+            folder: "sent",
+            dealValue: Number(lead.dealValue) || 0,
+            depositAmount: Number(lead.depositRequirement) || 0,
+            genre: lead.genre || "Publishing",
+            wordCount: Number(lead.wordCount) || 0,
+            leadId: lead.id,
+            unread: false,
+          },
+        });
+
+        await prisma.emailMessage.create({
+          data: {
+            threadId: thread.id,
+            senderType: "closer",
+            senderName: fromName,
+            senderEmail: fromEmail,
+            recipientName: lead.authorName,
+            recipientEmail: toEmail,
+            subject,
+            bodyHtml: htmlBody,
+            status: "delivered",
+            attachmentsJson:
+              dbAttachmentsMeta.length > 0 ? JSON.stringify(dbAttachmentsMeta) : null,
+            messageId: dispatchRes.messageId,
+          },
+        });
+
+        const finalOutcome = `${
+          dispatchRes.mode === "smtp" ? "Delivered via SMTP" : "Email Dispatched"
+        } (${effectiveBrandName})`;
+        await prisma.campaignExecutionLog.update({
+          where: { id: execLog.id },
+          data: { outcome: finalOutcome, messagePreview: subject },
+        });
+
+        await recordLeadInteraction({
+          leadId: lead.id,
+          type: "email_sent",
+          direction: "outbound",
+          channel: "Email",
+          summary: `[Campaign: ${campaign.name}] Email Sent: ${subject}`,
+          details: stripSnippet,
+          outcome: finalOutcome,
+          sentiment: "Neutral — Exploring / Undecided",
+          campaignSegment: campaign.category?.name || "Unassigned",
+          campaignName: campaign.name,
+          brandId: effectiveBrandId,
+          brandName: effectiveBrandName,
+          repRealName: sessionUser.realFullName || null,
+          pseudonym: customerPersona,
+          actorName: actorDisplayLabel,
+          occurredAt: new Date(),
+          skipBroadcast: true,
+        });
+
+        executedNow++;
+        positiveOrDelivered++;
+        results.push({ leadId: lead.id, status: "sent", mode: dispatchRes.mode, to: toEmail });
+
+      // ---------------- TEXT / SMS CAMPAIGN ----------------
+      } else if (campaign.channel === "text") {
+        if (lead.smsOptOut || lead.doNotCall) {
+          results.push({ leadId: lead.id, status: "skipped", reason: "SMS Opt-Out / DNC" });
+          continue;
+        }
+        const phone = lead.phoneNumber?.trim();
+        if (!phone) {
+          await prisma.campaignExecutionLog.create({
+            data: {
+              campaignId: campaign.id,
+              leadId: lead.id,
+              channel: "text",
+              status: "skipped",
+              stepNumber,
+              outcome: "Missing phone number",
+              actorName: actorDisplayLabel,
+            },
+          });
+          results.push({ leadId: lead.id, status: "skipped", reason: "Missing phone" });
+          continue;
+        }
+
+        if (!ignoreTimeWindow && config.smsWindow === "business_hours" && config.enforceQuietHoursSkip !== false) {
+          const tz = evaluateLeadTimeWindow(lead, {
+            enabled: true,
+            windowStart: config.tzWindowStart || "09:00",
+            windowEnd: config.tzWindowEnd || "19:00",
+            skipWeekends: Boolean(config.skipWeekends),
+          });
+          if (!tz.inWindow) {
+            results.push({ leadId: lead.id, status: "skipped", reason: `Quiet Hours (${tz.localTimeLabel})` });
+            continue;
+          }
+        }
+
+        const rawMessages: string[] =
+          Array.isArray(config.smsMessages) && config.smsMessages.length > 0
+            ? config.smsMessages.map((m: unknown) => String(m || "").trim()).filter(Boolean)
+            : [
+                String(
+                  config.messageTemplate ||
+                    `Hi {{author_first_name}}, this is {{closer_persona}} with {{brand_name}}. Still looking to publish {{book_title}}?`
+                ).trim(),
+              ].filter(Boolean);
+
+        const renderedMessages = rawMessages.map((tpl) =>
+          renderMergeTags(tpl, lead, customerPersona, closerDid, undefined, idx, effectiveBrandName)
+        );
+        const finalSmsText = renderedMessages.join("\n\n");
+
+        const modeLabel =
+          config.smsExecutionMode === "manual_copy"
+            ? "Manual Copy & Send"
+            : "Dispatched via PC SMS App";
+
+        await recordLeadInteraction({
+          leadId: lead.id,
+          type: "sms_outbound",
+          direction: "outbound",
+          channel: "Text / SMS",
+          summary: `[Campaign: ${campaign.name}] Text Dispatched (${renderedMessages.length} msg${renderedMessages.length > 1 ? "s" : ""})`,
+          details: renderedMessages.map((m, i) => (renderedMessages.length > 1 ? `[${i + 1}] ${m}` : m)).join("\n"),
+          outcome: `${modeLabel} (${closerDid})`,
+          campaignSegment: campaign.category?.name || "Unassigned",
+          campaignName: campaign.name,
+          brandId: effectiveBrandId,
+          brandName: effectiveBrandName,
+          repRealName: sessionUser.realFullName || null,
+          pseudonym: customerPersona,
+          actorName: actorDisplayLabel,
+          occurredAt: new Date(),
+          skipBroadcast: true,
+        });
+
+        await prisma.campaignExecutionLog.create({
+          data: {
+            campaignId: campaign.id,
+            leadId: lead.id,
+            channel: "text",
+            status: "delivered",
+            variant: "A",
+            stepNumber,
+            outcome: modeLabel,
+            recipientContact: phone,
+            messagePreview: (renderedMessages[0] || finalSmsText).slice(0, 140),
+            actorName: actorDisplayLabel,
+          },
+        });
+
+        executedNow++;
+        positiveOrDelivered++;
+        results.push({
+          leadId: lead.id,
+          status: "delivered",
+          to: phone,
+          renderedText: finalSmsText,
+          renderedMessages,
+        });
+
+      // ---------------- CALL CAMPAIGN ----------------
+      } else if (campaign.channel === "call") {
+        const phone = lead.phoneNumber?.trim();
+        const outcomeStr = callOutcome || "Call Attempted — Logged";
+        const isDnc = /do not call|\bdnc\b/i.test(outcomeStr);
+        const isPositiveOutcome = /accepted|interested|proposal|quote|moving forward|callback|call me later|promote/i.test(
+          outcomeStr
+        );
+        const isConnected = /accepted|declined|rejected|call me later|callback|gatekeeper|wrong person|needs time/i.test(
+          outcomeStr
+        );
+
+        const cleanCallTranscript = typeof rawTranscript === "string" ? rawTranscript.trim() : "";
+        let aiCallSummary: Awaited<ReturnType<typeof summarizeManualTranscript>> | null = null;
+        if (cleanCallTranscript) {
+          aiCallSummary = await summarizeManualTranscript({
+            channel: "Phone Call",
+            brandName: effectiveBrandName,
+            authorName: lead.authorName,
+            repName: actorDisplayLabel,
+            direction: "outbound",
+            outcome: outcomeStr,
+            notes: callNotes?.trim() || null,
+            rawTranscript: cleanCallTranscript,
+          });
+        }
+
+        const callSummaryHeadline = aiCallSummary?.title
+          ? `[Campaign: ${campaign.name}] Call: ${aiCallSummary.title}`
+          : `[Campaign: ${campaign.name}] Call: ${outcomeStr}`;
+
+        const callInteraction = await recordLeadInteraction({
+          leadId: lead.id,
+          type: "call_outbound",
+          direction: "outbound",
+          channel: "Phone Call",
+          summary: callSummaryHeadline,
+          details: [
+            aiCallSummary?.points?.length
+              ? aiCallSummary.points.map((p) => `• ${p}`).join("\n")
+              : null,
+            callNotes?.trim() || (!aiCallSummary?.points?.length ? renderMergeTags(config.callScript || "", lead, customerPersona, closerDid, undefined, idx, effectiveBrandName).slice(0, 160) : null),
+            callDurationSec ? `Duration: ${callDurationSec}s` : null,
+            callbackAt
+              ? `Callback Requested: ${new Date(callbackAt).toLocaleString()}`
+              : callbackTimeOptional
+              ? "Callback Requested (Time Optional / Flexible)"
+              : null,
+          ]
+            .filter(Boolean)
+            .join("\n"),
+          outcome: outcomeStr,
+          sentiment:
+            sentiment?.trim() ||
+            (isPositiveOutcome
+              ? "Warm — Interested & Engaged"
+              : /declined|rejected|dnc/i.test(outcomeStr)
+              ? "Cold / Uninterested / Price Blocked"
+              : "Neutral — Exploring / Undecided"),
+          objectionCategory: objectionCategory?.trim() || null,
+          campaignSegment: campaignSegment?.trim() || campaign.category?.name || "Unassigned",
+          campaignName: campaign.name,
+          brandId: effectiveBrandId,
+          brandName: effectiveBrandName,
+          repRealName: sessionUser.realFullName || null,
+          pseudonym: customerPersona,
+          actorName: actorDisplayLabel,
+          rawTranscript: cleanCallTranscript || null,
+          aiSummaryPointsJson: aiCallSummary?.points?.length
+            ? JSON.stringify(aiCallSummary.points)
+            : null,
+          occurredAt: new Date(),
+          skipBroadcast: true,
+        });
+
+        if (aiCallSummary?.points?.length) {
+          await syncInteractionToChatSummary({
+            lead,
+            interaction: {
+              id: callInteraction.id,
+              channel: "Phone Call",
+              direction: "outbound",
+              summary: callSummaryHeadline,
+              outcome: outcomeStr,
+              brandId: effectiveBrandId,
+              brandName: effectiveBrandName,
+              repRealName: sessionUser.realFullName || null,
+              pseudonym: customerPersona,
+              occurredAt: callInteraction.occurredAt,
+              rawTranscript: cleanCallTranscript,
+            },
+            title: aiCallSummary.title,
+            points: aiCallSummary.points,
+            aiModel: aiCallSummary.aiModel,
+          }).catch(() => {});
+        }
+
+        await prisma.campaignExecutionLog.create({
+          data: {
+            campaignId: campaign.id,
+            leadId: lead.id,
+            channel: "call",
+            status: isDnc ? "unsubscribed" : "dialed",
+            outcome: outcomeStr,
+            durationSec: typeof callDurationSec === "number" ? callDurationSec : null,
+            recipientContact: phone || "No phone",
+            messagePreview: callNotes?.trim() || outcomeStr,
+            actorName: actorDisplayLabel,
+          },
+        });
+
+        if (/call me later|callback/i.test(outcomeStr) || callbackAt || callbackTimeOptional) {
+          const parsedCb = callbackAt ? new Date(callbackAt) : null;
+          const fallbackTomorrow = new Date();
+          fallbackTomorrow.setDate(fallbackTomorrow.getDate() + 1);
+          fallbackTomorrow.setHours(10, 0, 0, 0);
+
+          const scheduledDate =
+            parsedCb && !Number.isNaN(parsedCb.getTime()) ? parsedCb : fallbackTomorrow;
+
+          await prisma.followupStep.create({
+            data: {
+              leadId: lead.id,
+              authorName: lead.authorName,
+              brandName: lead.brandName,
+              closerPersona: customerPersona,
+              channel: "Phone Call",
+              purpose: callbackTimeOptional
+                ? "Callback Requested (Time Optional / Flexible)"
+                : "Scheduled Callback from Call Campaign",
+              priority: "High",
+              campaignTag: campaign.name,
+              scheduledAt: scheduledDate,
+              plannedAction: callbackTimeOptional
+                ? `Call back author (Flexible / Time Optional) — ${campaign.name}`
+                : `Call back at ${scheduledDate.toLocaleString()} — ${campaign.name}`,
+              status: "scheduled",
+              notes: callNotes?.trim() || undefined,
+            },
+          });
+        }
+
+        const leadUpdates: any = {};
+        if (isDnc) leadUpdates.doNotCall = true;
+        if (promoteToFollowups && !isDnc) {
+          leadUpdates.pipelineStage = "Hot Assigned";
+          leadUpdates.campaignCategoryId = null;
+          leadUpdates.routingDestination = "myself";
+        }
+        if (Object.keys(leadUpdates).length > 0) {
+          await prisma.lead.update({ where: { id: lead.id }, data: leadUpdates });
+          if (promoteToFollowups && !isDnc) {
+            await recordLeadLifecycleEvent({
+              leadId: lead.id,
+              eventType: "stage_changed",
+              channel: "Campaigns",
+              title: `Moved to Follow-ups from ${campaign.name}`,
+              details: `Promoted after call outcome: ${outcomeStr}`,
+              outcome: "Hot Assigned",
+              brandName: lead.brandName || "Publishing Desk",
+              repRealName: sessionUser.realFullName || null,
+              pseudonym: customerPersona,
+              actorName: actorDisplayLabel,
+              occurredAt: new Date(),
+              skipBroadcast: true,
+            });
+          }
+        }
+
+        executedNow++;
+        if (isConnected) positiveOrDelivered++;
+        if (isPositiveOutcome) repliedOrPositive++;
+        results.push({ leadId: lead.id, status: "dialed", outcome: outcomeStr });
+      }
+    }
+
+    const updatedCampaign = await prisma.outreachCampaign.update({
+      where: { id: campaign.id },
+      data: {
+        status: "running",
+        totalTargeted: Math.max(campaign.totalTargeted, leads.length),
+        executedCount: { increment: executedNow },
+        connectedOrDeliveredCount: { increment: positiveOrDelivered },
+        repliedOrPositiveCount: { increment: repliedOrPositive },
+        lastRunAt: new Date(),
+      },
+      include: {
+        category: true,
+        executions: { orderBy: { executedAt: "desc" }, take: 250 },
+      },
+    });
+
+    try {
+      wsHub.broadcastToRoom("reps_floor", "lead:updated", {
+        leadIds: leads.map((l) => l.id),
+        campaignId: campaign.id,
+      });
+    } catch {}
+
+    return NextResponse.json({
+      success: true,
+      executedNow,
+      results,
+      campaign: {
+        ...updatedCampaign,
+        categoryName: updatedCampaign.category?.name || "Unassigned",
+        config,
+        lastRunAt: updatedCampaign.lastRunAt?.toISOString() || null,
+        createdAt: updatedCampaign.createdAt.toISOString(),
+        executions: updatedCampaign.executions.map((e) => ({
+          ...e,
+          openedAt: e.openedAt ? e.openedAt.toISOString() : null,
+          clickedAt: e.clickedAt ? e.clickedAt.toISOString() : null,
+          executedAt: e.executedAt.toISOString(),
+        })),
+      },
+    });
+  } catch (error) {
+    console.error("Execute campaign error:", error);
+    return NextResponse.json(
+      { success: false, error: error instanceof Error ? error.message : "Campaign execution failed" },
+      { status: 500 }
+    );
+  }
+}

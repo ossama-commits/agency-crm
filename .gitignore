@@ -1,0 +1,12 @@
+node_modules
+# Keep environment variables and backups out of version control
+.env
+.env.*
+!.env.example
+.next
+public/uploads
+prisma/*.db
+prisma/*.db-*
+*.tsbuildinfo
+
+/src/generated/prisma

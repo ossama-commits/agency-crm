@@ -1,0 +1,55 @@
+import { NextRequest, NextResponse } from "next/server";
+import { prisma } from "@/lib/prisma";
+
+export async function GET(request: NextRequest) {
+  const cid = request.nextUrl.searchParams.get("cid");
+  const lid = request.nextUrl.searchParams.get("lid");
+
+  if (lid) {
+    try {
+      await prisma.lead.update({
+        where: { id: lid },
+        data: { emailOptOut: true },
+      });
+      await prisma.leadInteraction.create({
+        data: {
+          leadId: lid,
+          type: "email_received",
+          direction: "inbound",
+          channel: "Email",
+          summary: "Prospect Unsubscribed from Campaign Emails",
+          outcome: "Unsubscribed (1-Click)",
+          sentiment: "Cold / Uninterested / Price Blocked",
+          actorName: "System Tracker",
+          occurredAt: new Date(),
+        },
+      });
+      if (cid) {
+        await prisma.campaignExecutionLog.create({
+          data: {
+            campaignId: cid,
+            leadId: lid,
+            channel: "email",
+            status: "unsubscribed",
+            outcome: "Prospect Unsubscribed",
+            actorName: "System Tracker",
+          },
+        });
+      }
+    } catch {
+      // safe noop
+    }
+  }
+
+  return new NextResponse(
+    `<!DOCTYPE html>
+<html><head><title>Unsubscribed</title></head>
+<body style="font-family:Arial,sans-serif;background:#f8fafc;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;">
+  <div style="background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:32px;max-width:420px;text-align:center;">
+    <h2 style="margin:0 0 8px;color:#0f172a;font-size:18px;">You've been unsubscribed</h2>
+    <p style="margin:0;color:#475569;font-size:14px;">You will no longer receive campaign updates from this outreach sequence.</p>
+  </div>
+</body></html>`,
+    { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } }
+  );
+}

@@ -1,0 +1,136 @@
+import { NextRequest, NextResponse } from "next/server";
+import { prisma } from "@/lib/prisma";
+import { getSessionUser } from "@/lib/auth";
+import { resolveSessionActorLabel } from "@/lib/repIdentity";
+
+function safeParseJson(raw?: string | null): Record<string, any> {
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return {};
+  }
+}
+
+export async function GET() {
+  try {
+    const sessionUser = await getSessionUser();
+    if (!sessionUser) {
+      return NextResponse.json({ success: false, error: "Unauthorized" }, { status: 401 });
+    }
+
+    const campaigns = await prisma.outreachCampaign.findMany({
+      orderBy: { createdAt: "desc" },
+      include: {
+        category: true,
+        executions: {
+          orderBy: { executedAt: "desc" },
+          take: 250,
+        },
+      },
+    });
+
+    return NextResponse.json({
+      success: true,
+      campaigns: campaigns.map(c => ({
+        id: c.id,
+        name: c.name,
+        channel: c.channel,
+        categoryId: c.categoryId,
+        categoryName: c.category?.name || "Unassigned",
+        brandId: c.brandId,
+        status: c.status,
+        config: safeParseJson(c.configJson),
+        totalTargeted: c.totalTargeted,
+        executedCount: c.executedCount,
+        connectedOrDeliveredCount: c.connectedOrDeliveredCount,
+        repliedOrPositiveCount: c.repliedOrPositiveCount,
+        createdById: c.createdById,
+        createdByName: c.createdByName,
+        lastRunAt: c.lastRunAt ? c.lastRunAt.toISOString() : null,
+        createdAt: c.createdAt.toISOString(),
+        executions: c.executions.map(e => ({
+          ...e,
+          openedAt: e.openedAt ? e.openedAt.toISOString() : null,
+          clickedAt: e.clickedAt ? e.clickedAt.toISOString() : null,
+          executedAt: e.executedAt.toISOString(),
+        })),
+      })),
+    });
+  } catch (error) {
+    return NextResponse.json(
+      { success: false, error: error instanceof Error ? error.message : "Failed to load campaigns" },
+      { status: 500 }
+    );
+  }
+}
+
+export async function POST(request: NextRequest) {
+  try {
+    const sessionUser = await getSessionUser();
+    if (!sessionUser) {
+      return NextResponse.json({ success: false, error: "Unauthorized" }, { status: 401 });
+    }
+
+    const body = await request.json();
+    const {
+      name,
+      channel = "email",
+      categoryId = null,
+      brandId = null,
+      config = {},
+    } = body;
+
+    if (!name?.trim()) {
+      return NextResponse.json({ success: false, error: "Campaign name is required" }, { status: 400 });
+    }
+    if (!["call", "text", "email"].includes(channel)) {
+      return NextResponse.json({ success: false, error: "Channel must be call, text, or email" }, { status: 400 });
+    }
+
+    const resolvedCatId = categoryId && categoryId !== "unassigned" ? categoryId : null;
+    const actorLabel = await resolveSessionActorLabel(sessionUser, brandId || null);
+
+    const created = await prisma.outreachCampaign.create({
+      data: {
+        name: name.trim(),
+        channel,
+        categoryId: resolvedCatId,
+        brandId: brandId && brandId !== "all" ? brandId : null,
+        status: "draft",
+        configJson: JSON.stringify(config || {}),
+        createdById: sessionUser.id,
+        createdByName: actorLabel,
+      },
+      include: { category: true },
+    });
+
+    return NextResponse.json({
+      success: true,
+      campaign: {
+        id: created.id,
+        name: created.name,
+        channel: created.channel,
+        categoryId: created.categoryId,
+        categoryName: created.category?.name || "Unassigned",
+        brandId: created.brandId,
+        status: created.status,
+        config: safeParseJson(created.configJson),
+        totalTargeted: 0,
+        executedCount: 0,
+        connectedOrDeliveredCount: 0,
+        repliedOrPositiveCount: 0,
+        createdById: created.createdById,
+        createdByName: created.createdByName,
+        lastRunAt: null,
+        createdAt: created.createdAt.toISOString(),
+        executions: [],
+      },
+    });
+  } catch (error) {
+    return NextResponse.json(
+      { success: false, error: error instanceof Error ? error.message : "Failed to create campaign" },
+      { status: 500 }
+    );
+  }
+}

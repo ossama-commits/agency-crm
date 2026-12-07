@@ -1,0 +1,696 @@
+"use client";
+
+import React, {
+  createContext,
+  useContext,
+  useState,
+  useEffect,
+  useCallback,
+  ReactNode,
+} from "react";
+import { StaffUser, UserRole, BrandInfo, BrandPersona } from "@/types/auth";
+
+interface AuthContextType {
+  currentUser: StaffUser | null;
+  users: StaffUser[];
+  brands: BrandInfo[];
+  agencyName: string;
+  updateAgencyName: (name: string) => void;
+  updateBrands: (brands: BrandInfo[]) => void;
+  createBrand: (data: Partial<BrandInfo>) => Promise<{ success: boolean; error?: string; brand?: BrandInfo }>;
+  login: (email: string, pass: string) => Promise<{ success: boolean; error?: string; isPending?: boolean }>;
+  requestAccount: (name: string, email: string, pass: string) => Promise<{ success: boolean; error?: string }>;
+  logout: () => Promise<void>;
+  refreshEmployees: () => Promise<StaffUser[] | null>;
+  refreshBrands: () => Promise<BrandInfo[] | null>;
+  refreshCurrentUser: () => Promise<void>;
+  approveEmployee: (
+    userId: string,
+    data: {
+      role: UserRole;
+      assignedBrandId?: string;
+      assignedBrandIds?: string[];
+      leadAssignedBrandIds?: string[];
+      monthlyDepositTarget?: number;
+      monthlyLeadTarget?: number;
+      maxConcurrentChats?: number;
+      initialPersona?: Partial<BrandPersona>;
+    }
+  ) => Promise<void>;
+  assignBrandsToMember: (
+    userId: string,
+    brandIds: string[],
+    primaryBrandId?: string,
+    leadAssignedBrandIds?: string[]
+  ) => Promise<{ success: boolean; error?: string }>;
+  rejectEmployee: (userId: string) => Promise<void>;
+  deleteEmployee: (userId: string) => Promise<void>;
+  toggleUserStatus: (userId: string) => Promise<void>;
+  updateEmployeePermissions: (
+    userId: string,
+    perms: { canReassignLeads?: boolean; canDeleteLeads?: boolean; canChat?: boolean; role?: UserRole }
+  ) => Promise<void>;
+  releaseEmployeeLeads: (userId: string) => Promise<{ success: boolean; count?: number; message?: string }>;
+  reassignEmployeeLeads: (userId: string, targetUserId: string) => Promise<{ success: boolean; count?: number; message?: string }>;
+  getPersonaForBrand: (brandId: string) => BrandPersona | null;
+  saveBrandPersona: (brandId: string, data: Partial<BrandPersona>) => Promise<{ success: boolean; error?: string }>;
+  canAccessTab: (tabPath: string) => boolean;
+  updateSellerPersonaSettings: (
+    userId: string,
+    data: {
+      westernPersonaName: string;
+      westernPersonaTitle: string;
+      virtualPhoneDid: string;
+    }
+  ) => Promise<void>;
+  editStaffMember: (
+    userId: string,
+    data: Partial<StaffUser> & { primaryBrandId?: string }
+  ) => Promise<{ success: boolean; error?: string; user?: StaffUser }>;
+  isMainSidebarCollapsed: boolean;
+  setIsMainSidebarCollapsed: React.Dispatch<React.SetStateAction<boolean>>;
+  isAuthLoaded: boolean;
+}
+
+const AuthContext = createContext<AuthContextType | undefined>(undefined);
+
+export function AuthProvider({ children }: { children: ReactNode }) {
+  const [users, setUsers] = useState<StaffUser[]>(() => {
+    if (typeof window !== "undefined") {
+      try {
+        const saved = localStorage.getItem("omni_staff_users");
+        if (saved) return JSON.parse(saved);
+      } catch {
+        // ignore
+      }
+    }
+    return [];
+  });
+
+  const [currentUser, setCurrentUser] = useState<StaffUser | null>(() => {
+    if (typeof window !== "undefined") {
+      try {
+        const saved = localStorage.getItem("omni_current_user");
+        if (saved) return JSON.parse(saved);
+      } catch {
+        // ignore
+      }
+    }
+    return null;
+  });
+
+  const [isAuthLoaded, setIsAuthLoaded] = useState(false);
+  const [brands, setBrands] = useState<BrandInfo[]>([]);
+  const [agencyName, setAgencyName] = useState<string>("OmniPublish Holdings LLC");
+  const [isMainSidebarCollapsed, setIsMainSidebarCollapsedState] = useState(false);
+
+  const setIsMainSidebarCollapsed: React.Dispatch<React.SetStateAction<boolean>> = (valOrFn) => {
+    setIsMainSidebarCollapsedState(prev => {
+      const nextVal = typeof valOrFn === "function" ? valOrFn(prev) : valOrFn;
+      try {
+        localStorage.setItem("omni_sidebar_collapsed", String(nextVal));
+      } catch {
+        // ignore
+      }
+      return nextVal;
+    });
+  };
+
+  // Helper: Refresh live brands from PostgreSQL
+  const refreshBrands = useCallback(async () => {
+    try {
+      const res = await fetch("/api/brands");
+      if (res.ok) {
+        const data = await res.json();
+        if (data.success && Array.isArray(data.brands)) {
+          setBrands(data.brands);
+          return data.brands;
+        }
+      }
+    } catch {
+      // fallback
+    }
+    return null;
+  }, []);
+
+  // Helper: Refresh live employees from PostgreSQL
+  const refreshEmployees = useCallback(async () => {
+    try {
+      const res = await fetch("/api/employees");
+      if (res.ok) {
+        const data = await res.json();
+        if (data.success && Array.isArray(data.users)) {
+          setUsers(data.users);
+          try {
+            localStorage.setItem("omni_staff_users", JSON.stringify(data.users));
+          } catch {
+            // ignore
+          }
+          return data.users;
+        }
+      }
+    } catch {
+      // fallback
+    }
+    return null;
+  }, []);
+
+  // Helper: Refresh currently authenticated user
+  const refreshCurrentUser = useCallback(async () => {
+    try {
+      const meRes = await fetch("/api/auth/me");
+      if (meRes.ok) {
+        const meData = await meRes.json();
+        if (meData.success && meData.user) {
+          // Also fetch full personas for this user
+          const pRes = await fetch("/api/personas");
+          let personas: BrandPersona[] = [];
+          if (pRes.ok) {
+            const pData = await pRes.json();
+            if (pData.success && Array.isArray(pData.personas)) {
+              personas = pData.personas;
+            }
+          }
+          const fullUser = { ...meData.user, brandPersonas: personas };
+          setCurrentUser(fullUser);
+          try {
+            localStorage.setItem("omni_current_user", JSON.stringify(fullUser));
+          } catch {
+            // ignore
+          }
+          return;
+        }
+      }
+      setCurrentUser(null);
+      try {
+        localStorage.removeItem("omni_current_user");
+      } catch {
+        // ignore
+      }
+    } catch {
+      // Keep cached user if transient network failure
+    } finally {
+      setIsAuthLoaded(true);
+    }
+  }, []);
+
+  // On mount: restore session, brands, and employees from DB
+  useEffect(() => {
+    try {
+      const savedUser = localStorage.getItem("omni_current_user");
+      if (savedUser && (savedUser.includes("ali@apexpublishers.com") || savedUser.includes("omnipublish.com") || savedUser.includes("usr-ali") || savedUser.includes("zain@") || savedUser.includes("bilal@"))) {
+        localStorage.removeItem("omni_current_user");
+        localStorage.removeItem("omni_staff_users");
+        localStorage.removeItem("omnipublish_negotiation_leads_v1");
+        setCurrentUser(null);
+        setUsers([]);
+      }
+      const savedSidebar = localStorage.getItem("omni_sidebar_collapsed");
+      if (savedSidebar !== null) {
+        setIsMainSidebarCollapsedState(savedSidebar === "true");
+      }
+      const savedAgency = localStorage.getItem("omni_agency_name");
+      if (savedAgency) setAgencyName(savedAgency);
+    } catch {
+      // ignore
+    }
+
+    async function init() {
+      await refreshBrands();
+      await refreshCurrentUser();
+      await refreshEmployees();
+    }
+    init();
+  }, [refreshBrands, refreshCurrentUser, refreshEmployees]);
+
+  // Login handler
+  const login = async (email: string, pass: string) => {
+    try {
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, password: pass }),
+      });
+
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        return {
+          success: false,
+          error: data.error || "Invalid credentials.",
+          isPending: Boolean(data.isPending),
+        };
+      }
+
+      await refreshCurrentUser();
+      await refreshEmployees();
+      return { success: true };
+    } catch {
+      return { success: false, error: "Network connection error to database server." };
+    }
+  };
+
+  // Register request handler
+  const requestAccount = async (name: string, email: string, pass: string) => {
+    try {
+      const res = await fetch("/api/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, email, password: pass }),
+      });
+
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        return { success: false, error: data.error || "Failed to submit registration." };
+      }
+
+      await refreshEmployees();
+      return { success: true };
+    } catch {
+      return { success: false, error: "Network connection error." };
+    }
+  };
+
+  // Logout handler
+  const logout = async () => {
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+    } catch {
+      // ignore
+    }
+    setCurrentUser(null);
+    try {
+      localStorage.removeItem("omni_current_user");
+    } catch {
+      // ignore
+    }
+  };
+
+  // Approve employee
+  const approveEmployee = async (
+    userId: string,
+    data: {
+      role: UserRole;
+      assignedBrandId?: string;
+      assignedBrandIds?: string[];
+      leadAssignedBrandIds?: string[];
+      monthlyDepositTarget?: number;
+      monthlyLeadTarget?: number;
+      maxConcurrentChats?: number;
+      initialPersona?: Partial<BrandPersona>;
+    }
+  ) => {
+    try {
+      const chosenBrand = brands.find(b => b.id === data.assignedBrandId) || brands[0];
+      await fetch(`/api/employees/${userId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "approve",
+          role: data.role,
+          assignedBrandId: data.assignedBrandId || chosenBrand?.id,
+          assignedBrandName: chosenBrand?.name,
+          assignedBrandIds: data.assignedBrandIds || (chosenBrand ? [chosenBrand.id] : []),
+          leadAssignedBrandIds: data.leadAssignedBrandIds || [],
+          monthlyDepositTarget: data.monthlyDepositTarget,
+          monthlyLeadTarget: data.monthlyLeadTarget,
+          maxConcurrentChats: data.maxConcurrentChats,
+          pseudonymName: data.initialPersona?.pseudonymName,
+          pseudonymTitle: data.initialPersona?.pseudonymTitle,
+          virtualPhoneDid: data.initialPersona?.virtualPhoneDid,
+          brandEmail: data.initialPersona?.brandEmail,
+        }),
+      });
+      await refreshEmployees();
+    } catch {
+      // fallback
+    }
+  };
+
+  // Assign brands to member
+  const assignBrandsToMember = async (
+    userId: string,
+    brandIds: string[],
+    primaryBrandId?: string,
+    leadAssignedBrandIds?: string[]
+  ): Promise<{ success: boolean; error?: string }> => {
+    try {
+      const primary = primaryBrandId || brandIds[0];
+      const matchBrand = brands.find(b => b.id === primary);
+      const res = await fetch(`/api/employees/${userId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "update_brands",
+          assignedBrandIds: brandIds,
+          assignedBrandId: primary,
+          assignedBrandName: matchBrand ? matchBrand.name : undefined,
+          leadAssignedBrandIds: leadAssignedBrandIds || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        return { success: false, error: data.error || "Failed to assign brands" };
+      }
+      await refreshEmployees();
+      if (currentUser?.id === userId) {
+        await refreshCurrentUser();
+      }
+      return { success: true };
+    } catch (err: any) {
+      return { success: false, error: err?.message || "Network error" };
+    }
+  };
+
+  // Update permissions
+  const updateEmployeePermissions = async (
+    userId: string,
+    perms: { canReassignLeads?: boolean; canDeleteLeads?: boolean; canChat?: boolean; role?: UserRole }
+  ) => {
+    try {
+      await fetch(`/api/employees/${userId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "update_permissions", ...perms }),
+      });
+      await refreshEmployees();
+      if (currentUser?.id === userId) {
+        await refreshCurrentUser();
+      }
+    } catch {
+      // fallback
+    }
+  };
+
+  // Release employee leads to Cold Pool
+  const releaseEmployeeLeads = async (userId: string) => {
+    try {
+      const res = await fetch(`/api/employees/${userId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "release_leads" }),
+      });
+      const data = await res.json();
+      await refreshEmployees();
+      return { success: data.success, count: data.releasedCount, message: data.message };
+    } catch {
+      return { success: false, message: "Network error releasing leads." };
+    }
+  };
+
+  // Reassign employee leads to another rep
+  const reassignEmployeeLeads = async (userId: string, targetUserId: string) => {
+    try {
+      const res = await fetch(`/api/employees/${userId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "reassign_leads", targetUserId }),
+      });
+      const data = await res.json();
+      await refreshEmployees();
+      return { success: data.success, count: data.reassignedCount, message: data.message };
+    } catch {
+      return { success: false, message: "Network error reassigning leads." };
+    }
+  };
+
+  // Get active pseudonym for a specific brand
+  const getPersonaForBrand = (brandId: string): BrandPersona | null => {
+    if (!currentUser) return null;
+    const personas = currentUser.brandPersonas || [];
+    const match = personas.find(p => p.brandId === brandId);
+    if (match) return match;
+
+    // Fallback to default persona or primary persona
+    const defaultP = personas.find(p => p.isDefault) || personas[0];
+    if (defaultP) return defaultP;
+
+    // Fallback constructed from user's persona settings
+    return {
+      id: "fallback-persona",
+      userId: currentUser.id,
+      brandId,
+      pseudonymName: currentUser.westernPersonaName || currentUser.realFullName,
+      pseudonymTitle: currentUser.westernPersonaTitle || "Publishing Specialist",
+      virtualPhoneDid: currentUser.virtualPhoneDid,
+      brandEmail: currentUser.brandEmail,
+      isDefault: true,
+    };
+  };
+
+  // Save/Update brand pseudonym in Settings
+  const saveBrandPersona = async (brandId: string, data: Partial<BrandPersona>) => {
+    try {
+      const res = await fetch("/api/personas", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ brandId, ...data }),
+      });
+      const resData = await res.json();
+      if (!res.ok || !resData.success) {
+        return { success: false, error: resData.error || "Failed to save pseudonym." };
+      }
+      await refreshCurrentUser();
+      await refreshEmployees();
+      return { success: true };
+    } catch {
+      return { success: false, error: "Network error saving pseudonym." };
+    }
+  };
+
+  // Create new brand (Owner only)
+  const createBrand = async (brandData: Partial<BrandInfo>) => {
+    try {
+      const res = await fetch("/api/brands", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(brandData),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        return { success: false, error: data.error || "Failed to create brand." };
+      }
+      await refreshBrands();
+      return { success: true, brand: data.brand };
+    } catch {
+      return { success: false, error: "Network connection error." };
+    }
+  };
+
+  // Role-Based Access Control tab visibility check
+  const canAccessTab = (tabPath: string): boolean => {
+    if (!currentUser) {
+      // While checking authentication on client, allow standard operational tabs so nav never vanishes/collapses
+      return tabPath !== "/dashboard/employees";
+    }
+    const role = currentUser.role;
+
+    if (role === "owner") return true;
+
+    if (role === "sales_lead") {
+      // Sales Lead can access all operational tabs + Teams (filtered to their brands), but not full legal settings
+      return tabPath !== "/dashboard/settings";
+    }
+
+    if (role === "sales_rep") {
+      // Sales Rep accesses chats, notifications, followups, cold pool, campaigns, emails, QA, and Settings (for their own persona)
+      const allowed = [
+        "/dashboard/radar",
+        "/dashboard/notifications",
+        "/dashboard/followups",
+        "/dashboard/lead-pool",
+        "/dashboard/campaigns",
+        "/dashboard/emails",
+        "/dashboard/contracts",
+        "/dashboard/payments",
+        "/dashboard/qa",
+        "/dashboard/settings",
+      ];
+      return allowed.some(p => tabPath.startsWith(p));
+    }
+
+    if (role === "marketer") {
+      // Marketer accesses notifications, radar (traffic attribution, and chats if permitted), cold pool (to enter leads), campaigns, analytics, QA
+      const allowed = [
+        "/dashboard/notifications",
+        "/dashboard/lead-pool",
+        "/dashboard/campaigns",
+        "/dashboard/analytics",
+        "/dashboard/qa",
+      ];
+      if (currentUser.canChat) {
+        allowed.push("/dashboard/radar");
+      }
+      return allowed.some(p => tabPath.startsWith(p));
+    }
+
+    return false;
+  };
+
+  // Reject employee
+  const rejectEmployee = async (userId: string) => {
+    try {
+      await fetch(`/api/employees/${userId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "reject" }),
+      });
+      await refreshEmployees();
+    } catch {
+      // fallback
+    }
+  };
+
+  // Delete employee
+  const deleteEmployee = async (userId: string) => {
+    const res = await fetch(`/api/employees/${userId}`, { method: "DELETE" });
+    if (!res.ok) {
+      throw new Error("Failed to delete staff member");
+    }
+    await refreshEmployees();
+  };
+
+  // Toggle user active / inactive status
+  const toggleUserStatus = async (userId: string) => {
+    try {
+      await fetch(`/api/employees/${userId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "toggle_status" }),
+      });
+      await refreshEmployees();
+    } catch {
+      // fallback
+    }
+  };
+
+  // Update seller Western persona settings
+  const updateSellerPersonaSettings = async (
+    userId: string,
+    data: {
+      westernPersonaName: string;
+      westernPersonaTitle: string;
+      virtualPhoneDid: string;
+    }
+  ) => {
+    try {
+      await fetch(`/api/employees/${userId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "update_persona", ...data }),
+      });
+      await refreshEmployees();
+      if (currentUser?.id === userId) {
+        await refreshCurrentUser();
+      }
+    } catch {
+      // fallback
+    }
+  };
+
+  // Edit employee general info
+  const editStaffMember = async (
+    userId: string,
+    data: Partial<StaffUser> & { primaryBrandId?: string }
+  ): Promise<{ success: boolean; error?: string; user?: StaffUser }> => {
+    try {
+      const res = await fetch(`/api/employees/${userId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(data),
+      });
+      const resData = await res.json();
+      if (!res.ok || !resData.success) {
+        return { success: false, error: resData.error || "Failed to update staff member" };
+      }
+      // Realtime in-memory state update
+      setUsers(prev =>
+        prev.map(u => (u.id === userId ? { ...u, ...data, ...(resData.user || {}) } : u))
+      );
+      if (currentUser?.id === userId) {
+        setCurrentUser(prev => (prev ? { ...prev, ...data, ...(resData.user || {}) } : prev));
+      }
+      await refreshEmployees();
+      if (currentUser?.id === userId) {
+        await refreshCurrentUser();
+      }
+      return { success: true, user: resData.user };
+    } catch (err: any) {
+      return { success: false, error: err?.message || "Network connection error" };
+    }
+  };
+
+  const updateAgencyName = (name: string) => {
+    setAgencyName(name);
+    try {
+      localStorage.setItem("omni_agency_name", name);
+    } catch {
+      // ignore
+    }
+  };
+
+  const updateBrands = (newBrands: BrandInfo[]) => {
+    setBrands(newBrands);
+    try {
+      localStorage.setItem("omni_brands_config", JSON.stringify(newBrands));
+    } catch {
+      // ignore
+    }
+    // Also persist to PostgreSQL / SQLite and re-sync server state
+    fetch("/api/brands", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ brands: newBrands }),
+    })
+      .then(res => {
+        if (res.ok) refreshBrands();
+      })
+      .catch(() => {});
+  };
+
+
+  return (
+    <AuthContext.Provider
+      value={{
+        currentUser,
+        users,
+        brands,
+        agencyName,
+        updateAgencyName,
+        updateBrands,
+        createBrand,
+        login,
+        requestAccount,
+        logout,
+        refreshEmployees,
+        refreshBrands,
+        refreshCurrentUser,
+        approveEmployee,
+        assignBrandsToMember,
+        rejectEmployee,
+        deleteEmployee,
+        toggleUserStatus,
+        updateEmployeePermissions,
+        releaseEmployeeLeads,
+        reassignEmployeeLeads,
+        getPersonaForBrand,
+        saveBrandPersona,
+        canAccessTab,
+        updateSellerPersonaSettings,
+        editStaffMember,
+        isMainSidebarCollapsed,
+        setIsMainSidebarCollapsed,
+        isAuthLoaded,
+      }}
+    >
+      {children}
+    </AuthContext.Provider>
+  );
+}
+
+export function useAuth() {
+  const context = useContext(AuthContext);
+  if (!context) {
+    throw new Error("useAuth must be used within an AuthProvider");
+  }
+  return context;
+}

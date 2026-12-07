@@ -1,0 +1,100 @@
+import { NextRequest, NextResponse } from "next/server";
+import { prisma } from "@/lib/prisma";
+import { getSessionUser } from "@/lib/auth";
+
+export async function GET(
+  request: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  try {
+    const { id } = await params;
+    const thread = await prisma.emailThread.findUnique({
+      where: { id },
+      include: {
+        messages: {
+          orderBy: { sentAt: "asc" },
+        },
+      },
+    });
+
+    if (!thread) {
+      return NextResponse.json({ success: false, error: "Thread not found" }, { status: 404 });
+    }
+
+    return NextResponse.json({ success: true, thread });
+  } catch (error) {
+    return NextResponse.json(
+      { success: false, error: error instanceof Error ? error.message : "Failed to load thread" },
+      { status: 500 }
+    );
+  }
+}
+
+export async function PATCH(
+  request: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  try {
+    const { id } = await params;
+    const body = await request.json();
+
+    const updated = await prisma.emailThread.update({
+      where: { id },
+      data: {
+        folder: body.folder,
+        unread: body.unread !== undefined ? Boolean(body.unread) : undefined,
+        isFlagged: body.isFlagged !== undefined ? Boolean(body.isFlagged) : undefined,
+      },
+    });
+
+    return NextResponse.json({ success: true, thread: updated });
+  } catch (error) {
+    return NextResponse.json(
+      { success: false, error: error instanceof Error ? error.message : "Failed to update thread" },
+      { status: 500 }
+    );
+  }
+}
+
+export async function DELETE(
+  request: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  try {
+    const sessionUser = await getSessionUser();
+    if (!sessionUser) {
+      return NextResponse.json({ success: false, error: "Unauthorized" }, { status: 401 });
+    }
+
+    const { id } = await params;
+    const thread = await prisma.emailThread.findUnique({ where: { id } });
+
+    if (!thread) {
+      return NextResponse.json({ success: false, error: "Thread not found" }, { status: 404 });
+    }
+
+    if (thread.folder !== "trash") {
+      // Move to trash (any staff can archive/trash)
+      await prisma.emailThread.update({
+        where: { id },
+        data: { folder: "trash" },
+      });
+      return NextResponse.json({ success: true, message: "Thread moved to trash" });
+    }
+
+    // Permanent delete if already in trash -> strictly Owner only
+    if (sessionUser.role !== "owner") {
+      return NextResponse.json(
+        { success: false, error: "Only the Agency Owner can permanently delete email threads." },
+        { status: 403 }
+      );
+    }
+    await prisma.emailThread.delete({ where: { id } });
+    return NextResponse.json({ success: true, message: "Thread permanently deleted" });
+  } catch (error) {
+    return NextResponse.json(
+      { success: false, error: error instanceof Error ? error.message : "Failed to delete thread" },
+      { status: 500 }
+    );
+  }
+}

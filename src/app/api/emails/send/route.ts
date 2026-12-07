@@ -1,0 +1,350 @@
+import { NextRequest, NextResponse } from "next/server";
+import { readFile } from "fs/promises";
+import path from "path";
+import { prisma } from "@/lib/prisma";
+import { sendEmail, getActiveEmailSettings } from "@/lib/email";
+import { getSessionUser } from "@/lib/auth";
+import { wsHub } from "@/lib/realtime/wsHub";
+import { resolveSessionActorLabel } from "@/lib/repIdentity";
+import { resolveStructuredAttribution, recordLeadInteraction } from "@/lib/interactionLogger";
+
+export async function POST(request: NextRequest) {
+  try {
+    const sessionUser = await getSessionUser();
+    const body = await request.json();
+
+    const {
+      threadId,
+      leadId,
+      to,
+      cc,
+      bcc,
+      recipientName,
+      subject,
+      html,
+      fromName,
+      fromEmail,
+      replyTo,
+      brandName,
+      brandId,
+      attachments,
+      isDraft,
+      scheduledFor,
+      dealValue,
+      depositAmount,
+      genre,
+      wordCount,
+      authorPhone,
+    } = body;
+
+    if (!to || !html) {
+      return NextResponse.json(
+        { success: false, error: "Recipient ('to') and 'html' body are required" },
+        { status: 400 }
+      );
+    }
+
+    let activeThreadId = threadId;
+    let resolvedBrandId = brandId || null;
+    let resolvedBrandName = brandName || "";
+    let previousMessageId: string | undefined;
+
+    if (activeThreadId) {
+      const existingThread = await prisma.emailThread.findUnique({
+        where: { id: activeThreadId },
+        include: { messages: { orderBy: { sentAt: "desc" }, take: 1 } },
+      });
+      if (existingThread) {
+        if (!resolvedBrandId && existingThread.brandId) resolvedBrandId = existingThread.brandId;
+        if (!resolvedBrandName && existingThread.brandName) resolvedBrandName = existingThread.brandName;
+        previousMessageId = existingThread.messages[0]?.messageId || undefined;
+      }
+    }
+
+    if (!resolvedBrandId && resolvedBrandName) {
+      const matchedBrand = await prisma.brand.findFirst({
+        where: { name: resolvedBrandName },
+        select: { id: true, name: true },
+      });
+      if (matchedBrand) resolvedBrandId = matchedBrand.id;
+    }
+
+    if (!resolvedBrandId && sessionUser?.assignedBrandId) {
+      resolvedBrandId = sessionUser.assignedBrandId;
+      if (!resolvedBrandName && sessionUser.assignedBrandName) {
+        resolvedBrandName = sessionUser.assignedBrandName;
+      }
+    }
+
+    if (!resolvedBrandName && resolvedBrandId) {
+      const b = await prisma.brand.findUnique({ where: { id: resolvedBrandId }, select: { name: true } });
+      if (b) resolvedBrandName = b.name;
+    }
+
+    const finalBrandName = resolvedBrandName || "Apex Ghostwriting";
+
+    // Look up session rep's brand-specific persona & email for this brand
+    const { settings, brandAccount, personaAccount } = await getActiveEmailSettings(
+      resolvedBrandId || undefined,
+      sessionUser?.id
+    );
+
+    const resolvedFromName =
+      fromName ||
+      personaAccount?.pseudonymName ||
+      (sessionUser?.westernPersonaName && sessionUser.westernPersonaName !== "Pending Assignment"
+        ? sessionUser.westernPersonaName
+        : null) ||
+      brandAccount?.fromName ||
+      settings.defaultFromName;
+
+    const resolvedFromEmail =
+      fromEmail ||
+      personaAccount?.brandEmail ||
+      brandAccount?.fromEmail ||
+      settings.defaultFromEmail;
+
+    const resolvedReplyTo =
+      replyTo ||
+      personaAccount?.brandEmail ||
+      brandAccount?.replyToEmail ||
+      resolvedFromEmail;
+
+    const parsedScheduledDate =
+      !isDraft && scheduledFor ? new Date(scheduledFor) : null;
+    const isScheduledSend = Boolean(
+      parsedScheduledDate &&
+        !Number.isNaN(parsedScheduledDate.getTime()) &&
+        parsedScheduledDate.getTime() > Date.now() + 10_000
+    );
+
+    const stripSnippet = html.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 140);
+    const targetFolder = isDraft ? "drafts" : isScheduledSend ? "scheduled" : "sent";
+    const clientMessageKey = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+    // 1. Dispatch via SMTP first when sending (never fake success on SMTP failure)
+    let sendResult: {
+      success: boolean;
+      messageId: string;
+      mode: "smtp" | "failed" | "draft" | "scheduled";
+      error?: string;
+    } = {
+      success: true,
+      messageId: isScheduledSend ? `sched-${Date.now()}` : `draft-${Date.now()}`,
+      mode: isScheduledSend ? "scheduled" : "draft",
+    };
+
+    // Convert uploaded or local Work Sample attachment descriptors into Nodemailer-safe attachments
+    const rawAttachments: any[] = Array.isArray(attachments) ? attachments : [];
+    const smtpAttachments: Array<{ filename: string; content?: string | Buffer; contentType?: string }> = [];
+    for (const a of rawAttachments) {
+      if (!a) continue;
+      const filename = a.name || a.filename || "attachment";
+      if (typeof a.dataUrl === "string" && a.dataUrl.includes("base64,")) {
+        const [meta, b64] = a.dataUrl.split("base64,");
+        const mime = meta.match(/data:([^;]+)/)?.[1] || a.type || undefined;
+        smtpAttachments.push({ filename, content: Buffer.from(b64, "base64"), contentType: mime });
+      } else if (typeof a.fileUrl === "string" && a.fileUrl.includes("/uploads/")) {
+        try {
+          const safeFile = path.basename(a.fileUrl);
+          const diskBuf = await readFile(path.join(process.cwd(), "public", "uploads", safeFile));
+          smtpAttachments.push({ filename, content: diskBuf, contentType: a.type || undefined });
+        } catch {
+          // skip unreadable sample file without crashing whole send
+        }
+      } else if (a.content) {
+        smtpAttachments.push({ filename, content: a.content, contentType: a.type || undefined });
+      }
+    }
+
+    const dbAttachmentsMeta = rawAttachments.map((a) => ({
+      name: a.name || a.filename || "attachment",
+      size: a.size || "File",
+      type: a.type,
+      fileUrl: a.fileUrl || undefined,
+      ...(isScheduledSend && a.dataUrl ? { dataUrl: a.dataUrl } : {}),
+      isOfficial: Boolean(a.isOfficial),
+    }));
+
+    if (!isDraft && !isScheduledSend) {
+      const dispatch = await sendEmail({
+        to: to.trim(),
+        cc: typeof cc === "string" && cc.trim() ? cc.trim() : undefined,
+        bcc: typeof bcc === "string" && bcc.trim() ? bcc.trim() : undefined,
+        recipientName,
+        subject: subject || "Publishing Proposal",
+        html,
+        fromName: resolvedFromName,
+        fromEmail: resolvedFromEmail,
+        replyTo: resolvedReplyTo,
+        brandId: resolvedBrandId || undefined,
+        brandName: finalBrandName,
+        senderUserId: sessionUser?.id,
+        inReplyTo: previousMessageId,
+        trackingMessageId: clientMessageKey,
+        attachments: smtpAttachments.length > 0 ? smtpAttachments : undefined,
+      });
+
+      if (!dispatch.success) {
+        return NextResponse.json(
+          {
+            success: false,
+            mode: "failed",
+            error: dispatch.error || "SMTP delivery failed",
+          },
+          { status: 400 }
+        );
+      }
+
+      sendResult = {
+        success: true,
+        messageId: dispatch.messageId,
+        mode: "smtp",
+      };
+    }
+
+    // 2. Upsert or find Thread (cleaning prior draft copy if resuming/sending a draft)
+    let wasDraftThread = false;
+    if (activeThreadId) {
+      const currThread = await prisma.emailThread.findUnique({ where: { id: activeThreadId } });
+      wasDraftThread = currThread?.folder === "drafts";
+      await prisma.emailThread.update({
+        where: { id: activeThreadId },
+        data: {
+          lastMessageAt: new Date(),
+          snippet: stripSnippet,
+          folder: targetFolder,
+          unread: false,
+          ...(wasDraftThread
+            ? {
+                authorName: recipientName || to.split("@")[0].replace(/\./g, " "),
+                authorEmail: to.trim(),
+                subject: subject || "Publishing Proposal",
+                brandName: finalBrandName,
+                brandId: resolvedBrandId || null,
+                closerPersona: resolvedFromName,
+                leadId: leadId || currThread?.leadId || null,
+              }
+            : {}),
+        },
+      });
+      if (wasDraftThread) {
+        await prisma.emailMessage.deleteMany({
+          where: { threadId: activeThreadId, status: "draft" },
+        });
+      }
+    } else {
+      const newThread = await prisma.emailThread.create({
+        data: {
+          authorName: recipientName || to.split("@")[0].replace(/\./g, " "),
+          authorEmail: to.trim(),
+          authorPhone: authorPhone || null,
+          brandName: finalBrandName,
+          brandId: resolvedBrandId || null,
+          closerPersona: resolvedFromName,
+          subject: subject || "Publishing Proposal",
+          snippet: stripSnippet,
+          folder: targetFolder,
+          dealValue: Number(dealValue) || 0,
+          depositAmount: Number(depositAmount) || 0,
+          genre: genre || "Non-Fiction",
+          wordCount: Number(wordCount) || 0,
+          leadId: leadId || null,
+          unread: false,
+        },
+      });
+      activeThreadId = newThread.id;
+    }
+
+    const scheduledMetaPayload = isScheduledSend
+      ? JSON.stringify({
+          cc: typeof cc === "string" && cc.trim() ? cc.trim() : undefined,
+          bcc: typeof bcc === "string" && bcc.trim() ? bcc.trim() : undefined,
+          brandId: resolvedBrandId || undefined,
+          brandName: finalBrandName,
+          senderUserId: sessionUser?.id,
+          actorName: sessionUser
+            ? await resolveSessionActorLabel(sessionUser, resolvedBrandId, resolvedFromName)
+            : resolvedFromName,
+          fromName: resolvedFromName,
+          fromEmail: resolvedFromEmail,
+          replyTo: resolvedReplyTo,
+          inReplyTo: previousMessageId,
+        })
+      : null;
+
+    // 3. Create EmailMessage using clientMessageKey as ID for reliable open tracking
+    const newMsg = await prisma.emailMessage.create({
+      data: {
+        id: clientMessageKey,
+        threadId: activeThreadId,
+        senderType: "closer",
+        senderName: resolvedFromName,
+        senderEmail: resolvedFromEmail,
+        recipientName: recipientName || to.split("@")[0],
+        recipientEmail: to.trim(),
+        subject: subject || "Publishing Proposal",
+        bodyHtml: html,
+        status: isDraft ? "draft" : isScheduledSend ? "queued" : "delivered",
+        scheduledFor: isScheduledSend ? parsedScheduledDate : null,
+        scheduledMetaJson: scheduledMetaPayload,
+        attachmentsJson: dbAttachmentsMeta.length > 0 ? JSON.stringify(dbAttachmentsMeta) : null,
+        messageId: sendResult.messageId,
+      },
+    });
+
+    // 4. Record outbound email interaction for Lead when actually dispatched (scheduled ones log on dispatch)
+    if (!isDraft && !isScheduledSend) {
+      try {
+        let resolvedLeadId = leadId || null;
+        if (!resolvedLeadId && to) {
+          const matchedLead = await prisma.lead.findFirst({
+            where: { emailAddress: to.trim().toLowerCase() },
+            select: { id: true },
+          });
+          if (matchedLead) resolvedLeadId = matchedLead.id;
+        }
+        if (resolvedLeadId) {
+          const attr = await resolveStructuredAttribution({
+            sessionUser,
+            brandId: resolvedBrandId,
+            brandName: finalBrandName,
+            explicitPersona: resolvedFromName,
+          });
+          await recordLeadInteraction({
+            leadId: resolvedLeadId,
+            type: "email_sent",
+            direction: "outbound",
+            channel: "Email",
+            summary: `Email Sent: ${subject || "Publishing Proposal"}`,
+            details: stripSnippet || null,
+            outcome: `Delivered (${resolvedFromEmail})`,
+            brandId: attr.brandId,
+            brandName: attr.brandName || finalBrandName,
+            repRealName: attr.repRealName,
+            pseudonym: attr.pseudonym || resolvedFromName,
+            actorName: attr.actorName,
+            occurredAt: new Date(),
+          });
+        }
+      } catch (leadSyncErr) {
+        console.warn("[Failed to log email interaction for lead]:", leadSyncErr);
+      }
+    }
+
+    return NextResponse.json({
+      success: true,
+      messageId: sendResult.messageId,
+      mode: sendResult.mode,
+      fromEmail: resolvedFromEmail,
+      fromName: resolvedFromName,
+      threadId: activeThreadId,
+      message: newMsg,
+    });
+  } catch (error) {
+    return NextResponse.json(
+      { success: false, error: error instanceof Error ? error.message : "Failed to send email" },
+      { status: 500 }
+    );
+  }
+}

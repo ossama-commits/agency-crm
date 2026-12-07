@@ -1,0 +1,649 @@
+"use client";
+
+import React, { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo } from "react";
+import { LiveVisitor } from "@/types/radar";
+import { useAuth } from "@/context/AuthContext";
+import { useRealtime } from "@/context/RealtimeContext";
+import {
+  playVisitorOnlineAlert,
+  playNewMessageAlert,
+  initAudioUnlock,
+  showDesktopNotification,
+  requestDesktopNotificationPermission,
+} from "@/utils/audioAlerts";
+import { getVisitorDisplayName } from "@/utils/visitorUtils";
+
+interface RadarNotificationContextType {
+  // Notification counts for UI badges
+  totalNotificationCount: number;
+  myChatsNotificationCount: number;
+  visitorsNotificationCount: number;
+  unreadAppNotificationsCount: number;
+  todayFollowupsCount: number;
+  notifiedVisitorIds: Set<string>;
+
+  // Real-time floor state
+  visitors: LiveVisitor[];
+  activeChatsCount: number;
+  unreadMessagesByChat: Record<string, number>;
+  reconnectedTimestamps: Record<string, number>;
+  isLoadingVisitors: boolean;
+  visitorsError: string | null;
+
+  // Actions
+  clearChatNotifications: (visitorId: string) => void;
+  clearVisitorsNotifications: () => void;
+  clearMyChatsNotifications: () => void;
+  requestDesktopNotificationPermission: () => Promise<boolean>;
+  refreshVisitors: () => Promise<void>;
+  refreshAppNotifications: () => Promise<void>;
+}
+
+const RadarNotificationContext = createContext<RadarNotificationContextType | undefined>(undefined);
+
+export function RadarNotificationProvider({ children }: { children: React.ReactNode }) {
+  const { currentUser, brands } = useAuth();
+  const brandsRef = useRef(brands);
+  brandsRef.current = brands;
+
+  const resolveBrandSound = useCallback(
+    (brandId?: string | null, brandName?: string | null, kind: "visitor" | "message" = "visitor") => {
+      const list = brandsRef.current || [];
+      const cleanName = brandName?.toLowerCase().trim();
+      const matched = list.find(
+        b => (brandId && b.id === brandId) || (cleanName && b.name.toLowerCase().trim() === cleanName)
+      );
+      if (kind === "visitor") {
+        return matched?.visitorAlertSound || "doorbell";
+      }
+      return matched?.messageAlertSound || "chime_pulse";
+    },
+    []
+  );
+
+  const [visitors, setVisitors] = useState<LiveVisitor[]>([]);
+  const [unreadAppNotificationsCount, setUnreadAppNotificationsCount] = useState<number>(0);
+  const [todayFollowupsCount, setTodayFollowupsCount] = useState<number>(0);
+  const [isLoadingVisitors, setIsLoadingVisitors] = useState<boolean>(true);
+  const [visitorsError, setVisitorsError] = useState<string | null>(null);
+
+  const [unreadMessagesByChat, setUnreadMessagesByChat] = useState<Record<string, number>>({});
+  const [reconnectedTimestamps, setReconnectedTimestamps] = useState<Record<string, number>>({});
+  const [newUnassignedVisitorIds, setNewUnassignedVisitorIds] = useState<Set<string>>(new Set());
+  const [newMyChatVisitorIds, setNewMyChatVisitorIds] = useState<Set<string>>(new Set());
+  const newUnassignedVisitorIdsRef = useRef<Set<string>>(new Set());
+  const newMyChatVisitorIdsRef = useRef<Set<string>>(new Set());
+
+  // Polling & tracking refs
+  const visitorsRef = useRef<LiveVisitor[]>([]);
+  const knownVisitorIdsRef = useRef<Set<string>>(new Set());
+  const onlineStatusMapRef = useRef<Map<string, boolean>>(new Map());
+  const isInitialVisitorsFetchRef = useRef<boolean>(true);
+  const knownMessageIdsRef = useRef<Set<string>>(new Set());
+  const isInitialMessagesFetchRef = useRef<boolean>(true);
+  const isFetchingRef = useRef<boolean>(false);
+  const pendingRefetchRef = useRef<boolean>(false);
+  const lastLandingChimeRef = useRef<Map<string, number>>(new Map());
+
+  // Initialize Web Audio API and notification permission listeners on first interaction
+  useEffect(() => {
+    initAudioUnlock();
+  }, []);
+
+  const fetchVisitors = useCallback(async () => {
+    if (isFetchingRef.current) {
+      pendingRefetchRef.current = true;
+      return;
+    }
+    if (typeof navigator !== "undefined" && !navigator.onLine) return;
+
+    isFetchingRef.current = true;
+    try {
+      const res = await fetch("/api/radar/visitors");
+      if (!res.ok) {
+        setVisitorsError(`Radar sync paused (HTTP status ${res.status}).`);
+        return;
+      }
+
+      const data = await res.json();
+      if (data.success && Array.isArray(data.visitors)) {
+        setVisitorsError(null);
+        const fetchedVisitors: LiveVisitor[] = data.visitors;
+        setVisitors(fetchedVisitors);
+        visitorsRef.current = fetchedVisitors;
+
+        const nowTs = Date.now();
+        const newlyReturnedMap: Record<string, number> = {};
+
+        const isLeadRecordedToAnyRep = (v: LiveVisitor) =>
+          Boolean((v.leadId || v.leadRecord) && v.assignedRepId);
+
+        const isAssignedToMe = (v: LiveVisitor) => {
+          if (!currentUser) return false;
+          const isLead = Boolean(
+            (v.leadId || v.leadRecord) &&
+              (v.assignedRepId === currentUser.id || v.leadRecord?.assignedPersona === currentUser.westernPersonaName)
+          );
+          const isDirectRep = v.assignedRepId === currentUser.id;
+          const isJoinedOtherClaimed =
+            isLeadRecordedToAnyRep(v) &&
+            v.assignedRepId !== currentUser.id &&
+            Boolean(v.joinedReps?.some(r => r.userId === currentUser.id));
+          return isLead || isDirectRep || isJoinedOtherClaimed;
+        };
+
+        // 1. Initial Load: Populate known IDs and seed active unassigned / my_chat visitors
+        if (isInitialVisitorsFetchRef.current) {
+          const initialFloorIds = new Set<string>();
+          const initialMyChatIds = new Set<string>();
+
+          fetchedVisitors.forEach(v => {
+            knownVisitorIdsRef.current.add(v.id);
+            onlineStatusMapRef.current.set(v.id, Boolean(v.isOnline));
+            if (v.messages && Array.isArray(v.messages)) {
+              v.messages.forEach(m => knownMessageIdsRef.current.add(m.id));
+            } else if (v.lastMessage && v.lastMessage.senderType === "author") {
+              knownMessageIdsRef.current.add(v.lastMessage.id);
+            }
+
+            // Seed active online visitors who have not yet been entertained or claimed
+            if (v.status !== "closed" && Boolean(v.isOnline) && !v.entertainedAt) {
+              if (isAssignedToMe(v)) {
+                initialMyChatIds.add(v.id);
+              } else if (!isLeadRecordedToAnyRep(v) && !v.assignedRepId) {
+                initialFloorIds.add(v.id);
+              }
+            }
+          });
+
+          setNewUnassignedVisitorIds(initialFloorIds);
+          newUnassignedVisitorIdsRef.current = initialFloorIds;
+          setNewMyChatVisitorIds(initialMyChatIds);
+          newMyChatVisitorIdsRef.current = initialMyChatIds;
+
+          isInitialVisitorsFetchRef.current = false;
+          isInitialMessagesFetchRef.current = false;
+        } else {
+          // 2. Continuous Real-time Background Detection
+          let shouldChime = false;
+          const chimeRef: { visitor: LiveVisitor | null } = { visitor: null };
+
+          const nextFloorIds = new Set(newUnassignedVisitorIdsRef.current);
+          const nextMyChatIds = new Set(newMyChatVisitorIdsRef.current);
+
+          fetchedVisitors.forEach(v => {
+            const isOnline = Boolean(v.isOnline);
+            const wasOnline = onlineStatusMapRef.current.get(v.id);
+            const lastActiveMs = new Date(v.lastActive).getTime();
+            const isFreshActivity = !Number.isNaN(lastActiveMs) && nowTs - lastActiveMs < 90000;
+            const becameOnline =
+              wasOnline === false && isOnline && v.isTabFocused !== false && isFreshActivity;
+
+            knownVisitorIdsRef.current.add(v.id);
+            onlineStatusMapRef.current.set(v.id, isOnline);
+
+            if (becameOnline) {
+              newlyReturnedMap[v.id] = nowTs;
+            }
+
+            if (v.messages && Array.isArray(v.messages)) {
+              v.messages.forEach(m => knownMessageIdsRef.current.add(m.id));
+            } else if (v.lastMessage && v.lastMessage.senderType === "author") {
+              knownMessageIdsRef.current.add(v.lastMessage.id);
+            }
+
+            // Pruning: if visitor is closed or offline, remove from pending notification sets
+            if (v.status === "closed" || !isOnline) {
+              nextFloorIds.delete(v.id);
+              nextMyChatIds.delete(v.id);
+              return;
+            }
+
+            // Pruning: if claimed as a lead to any rep or entertained, remove from floor queue
+            if (isLeadRecordedToAnyRep(v) || v.assignedRepId || v.entertainedAt) {
+              nextFloorIds.delete(v.id);
+            }
+
+            // Pruning: if claimed by another rep or entertained, remove from MyChats queue
+            if ((v.assignedRepId && v.assignedRepId !== currentUser?.id) || v.entertainedAt) {
+              nextMyChatIds.delete(v.id);
+            }
+
+            // Target 1: Unassigned Floor Visitor (available for all floor reps & owner)
+            if (!isLeadRecordedToAnyRep(v) && !v.assignedRepId && !v.entertainedAt && isOnline) {
+              if (!nextFloorIds.has(v.id)) {
+                nextFloorIds.add(v.id);
+                shouldChime = true;
+                if (!chimeRef.visitor) chimeRef.visitor = v;
+              } else if (becameOnline) {
+                shouldChime = true;
+                if (!chimeRef.visitor) chimeRef.visitor = v;
+              }
+            }
+
+            // Target 2: My Chats Visitor (assigned to current rep)
+            if (isAssignedToMe(v) && !v.entertainedAt && isOnline) {
+              if (!nextMyChatIds.has(v.id)) {
+                nextMyChatIds.add(v.id);
+                shouldChime = true;
+                if (!chimeRef.visitor) chimeRef.visitor = v;
+              } else if (becameOnline) {
+                shouldChime = true;
+                if (!chimeRef.visitor) chimeRef.visitor = v;
+              }
+            }
+          });
+
+          // Sync state and refs
+          setNewUnassignedVisitorIds(nextFloorIds);
+          newUnassignedVisitorIdsRef.current = nextFloorIds;
+          setNewMyChatVisitorIds(nextMyChatIds);
+          newMyChatVisitorIdsRef.current = nextMyChatIds;
+
+          if (Object.keys(newlyReturnedMap).length > 0) {
+            setReconnectedTimestamps(prev => ({ ...prev, ...newlyReturnedMap }));
+          }
+
+          // Single collective chime for arrival / online event (using that brand's configured visitor voice)
+          const chimeVisitor = chimeRef.visitor;
+          if (shouldChime && chimeVisitor) {
+            playVisitorOnlineAlert(
+              resolveBrandSound(chimeVisitor.brandId, chimeVisitor.brandName, "visitor"),
+              chimeVisitor.brandName
+            );
+
+            if (typeof document !== "undefined" && document.hidden) {
+              const name = getVisitorDisplayName(chimeVisitor);
+              showDesktopNotification("🟢 Visitor Online | OmniPublish Radar", {
+                body: `${name} (${chimeVisitor.brandName || "Website"}) arrived on the website!`,
+              });
+            }
+          }
+
+          // 3. Detect New Inbound Messages (Author Messages)
+          fetchedVisitors.forEach(v => {
+            if (v.lastMessage && v.lastMessage.senderType === "author") {
+              const msgId = v.lastMessage.id;
+              if (!knownMessageIdsRef.current.has(msgId)) {
+                knownMessageIdsRef.current.add(msgId);
+
+                const isAssignedToOther = Boolean(v.assignedRepId && v.assignedRepId !== currentUser?.id);
+                if (!isAssignedToOther && v.status !== "closed") {
+                  setUnreadMessagesByChat(prev => ({
+                    ...prev,
+                    [v.id]: (prev[v.id] || 0) + 1,
+                  }));
+
+                  // Collective debounced chime using this brand's configured message sound
+                  playNewMessageAlert(
+                    resolveBrandSound(v.brandId, v.brandName, "message"),
+                    v.brandName
+                  );
+
+                  if (typeof document !== "undefined" && document.hidden) {
+                    showDesktopNotification(`💬 Message from ${getVisitorDisplayName(v)}`, {
+                      body: v.lastMessage.content || "New message received in chat.",
+                    });
+                  }
+                }
+              }
+            }
+          });
+
+          // 4. Purge messages if claimed by another rep or closed
+          setUnreadMessagesByChat(prev => {
+            let changed = false;
+            const next = { ...prev };
+            fetchedVisitors.forEach(v => {
+              const isAssignedToOther = Boolean(v.assignedRepId && v.assignedRepId !== currentUser?.id);
+              const isClosed = v.status === "closed";
+              if (isAssignedToOther || isClosed) {
+                if (next[v.id]) {
+                  delete next[v.id];
+                  changed = true;
+                }
+              }
+            });
+            return changed ? next : prev;
+          });
+
+          // Global entertainment synchronization: If someone opened/entertained visitor, clear unread
+          const newlyEntertainedIds = new Set<string>();
+          fetchedVisitors.forEach(v => {
+            if (v.entertainedAt) {
+              const entertainedTs = new Date(v.entertainedAt).getTime();
+              const lastMsgTs = v.lastMessage?.createdAt ? new Date(v.lastMessage.createdAt).getTime() : 0;
+              if (entertainedTs >= lastMsgTs) {
+                newlyEntertainedIds.add(v.id);
+              }
+            }
+          });
+
+          if (newlyEntertainedIds.size > 0) {
+            setUnreadMessagesByChat(prev => {
+              let changed = false;
+              const next = { ...prev };
+              newlyEntertainedIds.forEach(id => {
+                if (next[id]) {
+                  delete next[id];
+                  changed = true;
+                }
+              });
+              return changed ? next : prev;
+            });
+          }
+        }
+      }
+    } catch (err: any) {
+      console.error("Radar global background polling error:", err);
+    } finally {
+      isFetchingRef.current = false;
+      setIsLoadingVisitors(false);
+      if (pendingRefetchRef.current) {
+        pendingRefetchRef.current = false;
+        Promise.resolve().then(() => fetchVisitors());
+      }
+    }
+  }, [currentUser]);
+
+  // Listen for instant WebSocket events from the floor
+  const { on } = useRealtime();
+
+  useEffect(() => {
+    const unsubMsg = on("chat:message", (msg: any) => {
+      if (!msg) return;
+      if (msg.senderType === "author") {
+        if (msg.id && knownMessageIdsRef.current.has(msg.id)) return;
+        if (msg.id) knownMessageIdsRef.current.add(msg.id);
+
+        const targetVisitor = visitorsRef.current.find(v => v.id === msg.chatId);
+        const isAssignedToOther = Boolean(
+          targetVisitor?.assignedRepId && targetVisitor.assignedRepId !== currentUser?.id
+        );
+
+        if (!isAssignedToOther) {
+          playNewMessageAlert(
+            resolveBrandSound(targetVisitor?.brandId || msg.brandId, targetVisitor?.brandName || msg.brandName, "message"),
+            targetVisitor?.brandName || msg.brandName
+          );
+          showDesktopNotification(
+            `New message from ${msg.senderName || "Visitor"}`,
+            msg.content || "Sent a message"
+          );
+          if (msg.chatId) {
+            setUnreadMessagesByChat((prev) => ({
+              ...prev,
+              [msg.chatId]: (prev[msg.chatId] || 0) + 1,
+            }));
+          }
+        }
+      }
+      fetchVisitors();
+    });
+
+    const unsubArrived = on("visitor:arrived", (payload: any) => {
+      const vId = payload?.visitorId || payload?.visitor?.id;
+      if (vId && payload?.isLanding) {
+        const now = Date.now();
+        const lastChime = lastLandingChimeRef.current.get(vId) || 0;
+        if (now - lastChime > 4000) {
+          lastLandingChimeRef.current.set(vId, now);
+          // Mark offline->online transition so fetchVisitors detects genuine tab landing & rings once
+          onlineStatusMapRef.current.set(vId, false);
+        }
+      }
+      fetchVisitors();
+    });
+
+    const unsubPresence = on("visitor:presence", (payload: any) => {
+      if (!payload?.visitorId) return;
+      if (!payload.isOnline) {
+        onlineStatusMapRef.current.set(payload.visitorId, false);
+        newUnassignedVisitorIdsRef.current.delete(payload.visitorId);
+        setNewUnassignedVisitorIds(new Set(newUnassignedVisitorIdsRef.current));
+        newMyChatVisitorIdsRef.current.delete(payload.visitorId);
+        setNewMyChatVisitorIds(new Set(newMyChatVisitorIdsRef.current));
+      }
+      setVisitors(prev =>
+        prev.map(v =>
+          v.id === payload.visitorId
+            ? {
+                ...v,
+                isOnline: payload.isOnline !== undefined ? Boolean(payload.isOnline) : v.isOnline,
+                isTabFocused:
+                  payload.isTabFocused !== undefined ? Boolean(payload.isTabFocused) : v.isTabFocused,
+                tabStatus: payload.tabStatus || (!payload.isOnline ? "offline" : payload.isTabFocused === false ? "away" : "active"),
+              }
+            : v
+        )
+      );
+      fetchVisitors();
+    });
+
+    const unsubVisitor = on("visitor:update", (updatedVisitor: any) => {
+      if (updatedVisitor?.id && (updatedVisitor.assignedRepId || updatedVisitor.entertainedAt)) {
+        newUnassignedVisitorIdsRef.current.delete(updatedVisitor.id);
+        setNewUnassignedVisitorIds(new Set(newUnassignedVisitorIdsRef.current));
+      }
+      fetchVisitors();
+    });
+
+    const unsubLeadUpdated = on("lead:updated", () => {
+      fetchVisitors();
+      refreshAppNotifications();
+    });
+
+    const unsubClaimed = on("chat:claimed", (payload: any) => {
+      if (payload?.visitorId) {
+        // Immediate 0ms removal of floor badge when claimed by ANY rep
+        newUnassignedVisitorIdsRef.current.delete(payload.visitorId);
+        setNewUnassignedVisitorIds(new Set(newUnassignedVisitorIdsRef.current));
+
+        // If claimed by another rep, clear from current user's unread & MyChats
+        if (payload.repId && payload.repId !== currentUser?.id) {
+          setUnreadMessagesByChat(prev => {
+            if (!prev[payload.visitorId]) return prev;
+            const next = { ...prev };
+            delete next[payload.visitorId];
+            return next;
+          });
+          newMyChatVisitorIdsRef.current.delete(payload.visitorId);
+          setNewMyChatVisitorIds(new Set(newMyChatVisitorIdsRef.current));
+        }
+      }
+      fetchVisitors();
+    });
+
+    const unsubEntertained = on("chat:entertained", (payload: any) => {
+      if (payload?.visitorId) {
+        newUnassignedVisitorIdsRef.current.delete(payload.visitorId);
+        setNewUnassignedVisitorIds(new Set(newUnassignedVisitorIdsRef.current));
+      }
+      fetchVisitors();
+    });
+
+    const unsubReleased = on("chat:released", () => {
+      fetchVisitors();
+    });
+
+    const unsubAppNotif = on("notification:new", () => {
+      refreshAppNotifications();
+    });
+
+    return () => {
+      unsubMsg();
+      unsubArrived();
+      unsubPresence();
+      unsubVisitor();
+      unsubLeadUpdated();
+      unsubClaimed();
+      unsubEntertained();
+      unsubReleased();
+      unsubAppNotif();
+    };
+  }, [on, fetchVisitors, currentUser]);
+
+  const refreshAppNotifications = useCallback(async () => {
+    if (!currentUser) return;
+    try {
+      const res = await fetch("/api/notifications", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data.success) {
+        if (typeof data.unreadCount === "number") {
+          setUnreadAppNotificationsCount(data.unreadCount);
+        }
+        if (typeof data.todayFollowupsCount === "number") {
+          setTodayFollowupsCount(data.todayFollowupsCount);
+        }
+      }
+    } catch {}
+  }, [currentUser]);
+
+  // Global lightweight safety background sync every 30s (real-time pushes handle instant updates)
+  useEffect(() => {
+    fetchVisitors();
+    refreshAppNotifications();
+    const interval = setInterval(() => {
+      fetchVisitors();
+      refreshAppNotifications();
+    }, 30000);
+
+    const handleReconnect = () => {
+      if (typeof navigator !== "undefined" && navigator.onLine) {
+        fetchVisitors();
+        refreshAppNotifications();
+      }
+    };
+
+    window.addEventListener("online", handleReconnect);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener("online", handleReconnect);
+    };
+  }, [fetchVisitors, refreshAppNotifications]);
+
+  // Compute live section badges
+  const myChatsUnreadCount = visitors.reduce((sum, v) => {
+    const isLeadRecordedToMe = Boolean(
+      (v.leadId || v.leadRecord) &&
+        (v.assignedRepId === currentUser?.id || v.leadRecord?.assignedPersona === currentUser?.westernPersonaName)
+    );
+    const isJoinedByMe = v.joinedReps?.some(r => r.userId === currentUser?.id);
+    if ((isLeadRecordedToMe || isJoinedByMe) && unreadMessagesByChat[v.id]) {
+      return sum + unreadMessagesByChat[v.id];
+    }
+    return sum;
+  }, 0);
+
+  const visitorsUnreadCount = visitors.reduce((sum, v) => {
+    const isLeadRecordedToAnyRep = Boolean((v.leadId || v.leadRecord) && v.assignedRepId);
+    if (!isLeadRecordedToAnyRep && unreadMessagesByChat[v.id]) {
+      return sum + unreadMessagesByChat[v.id];
+    }
+    return sum;
+  }, 0);
+
+  const myChatsNotificationCount = myChatsUnreadCount + newMyChatVisitorIds.size;
+  const visitorsNotificationCount = visitorsUnreadCount + newUnassignedVisitorIds.size;
+  const totalNotificationCount = myChatsNotificationCount + visitorsNotificationCount;
+
+  // Active chats count
+  const activeChatsCount = visitors.filter(v => {
+    const isClaimedAny = Boolean((v.leadId || v.leadRecord) && v.assignedRepId);
+    const isLeadRecordedToMe = Boolean(
+      isClaimedAny &&
+        (v.assignedRepId === currentUser?.id || v.leadRecord?.assignedPersona === currentUser?.westernPersonaName)
+    );
+    const isJoinedByMe =
+      isClaimedAny &&
+      v.assignedRepId !== currentUser?.id &&
+      Boolean(v.joinedReps?.some(r => r.userId === currentUser?.id));
+    return (isLeadRecordedToMe || isJoinedByMe) && v.status !== "closed";
+  }).length;
+
+  // Update document title with notification count
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+
+    if (totalNotificationCount > 0) {
+      document.title = `(${totalNotificationCount}) New Activity | OmniPublish CRM`;
+    } else {
+      document.title = "OmniPublish BPO Cockpit | Multi-Brand Sales Floor";
+    }
+  }, [totalNotificationCount]);
+
+  // Clearing actions
+  const clearChatNotifications = useCallback((visitorId: string) => {
+    setUnreadMessagesByChat(prev => {
+      if (!prev[visitorId]) return prev;
+      const next = { ...prev };
+      delete next[visitorId];
+      return next;
+    });
+
+    newUnassignedVisitorIdsRef.current.delete(visitorId);
+    setNewUnassignedVisitorIds(new Set(newUnassignedVisitorIdsRef.current));
+
+    newMyChatVisitorIdsRef.current.delete(visitorId);
+    setNewMyChatVisitorIds(new Set(newMyChatVisitorIdsRef.current));
+
+    setReconnectedTimestamps(prev => {
+      if (!prev[visitorId]) return prev;
+      const next = { ...prev };
+      delete next[visitorId];
+      return next;
+    });
+  }, []);
+
+  const clearVisitorsNotifications = useCallback(() => {
+    newUnassignedVisitorIdsRef.current.clear();
+    setNewUnassignedVisitorIds(new Set());
+  }, []);
+
+  const clearMyChatsNotifications = useCallback(() => {
+    newMyChatVisitorIdsRef.current.clear();
+    setNewMyChatVisitorIds(new Set());
+  }, []);
+
+  const notifiedVisitorIds = useMemo(() => {
+    const merged = new Set<string>(newUnassignedVisitorIds);
+    newMyChatVisitorIds.forEach(id => merged.add(id));
+    return merged;
+  }, [newUnassignedVisitorIds, newMyChatVisitorIds]);
+
+  return (
+    <RadarNotificationContext.Provider
+      value={{
+        totalNotificationCount,
+        myChatsNotificationCount,
+        visitorsNotificationCount,
+        unreadAppNotificationsCount,
+        todayFollowupsCount,
+        notifiedVisitorIds,
+        visitors,
+        activeChatsCount,
+        unreadMessagesByChat,
+        reconnectedTimestamps,
+        isLoadingVisitors,
+        visitorsError,
+        clearChatNotifications,
+        clearVisitorsNotifications,
+        clearMyChatsNotifications,
+        requestDesktopNotificationPermission,
+        refreshVisitors: fetchVisitors,
+        refreshAppNotifications,
+      }}
+    >
+      {children}
+    </RadarNotificationContext.Provider>
+  );
+}
+
+export function useRadarNotifications() {
+  const context = useContext(RadarNotificationContext);
+  if (!context) {
+    throw new Error("useRadarNotifications must be used within a RadarNotificationProvider");
+  }
+  return context;
+}

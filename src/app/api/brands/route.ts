@@ -1,0 +1,227 @@
+import { NextRequest, NextResponse } from "next/server";
+import { prisma } from "@/lib/prisma";
+import { getSessionUser } from "@/lib/auth";
+
+let fullBrandsCache: { data: any[]; expiry: number } | null = null;
+let lightBrandsCache: { data: any[]; expiry: number } | null = null;
+
+function invalidateBrandsCache() {
+  fullBrandsCache = null;
+  lightBrandsCache = null;
+}
+
+export async function GET(req: NextRequest) {
+  try {
+    const isLight = req.nextUrl.searchParams.get("light") === "true";
+    const now = Date.now();
+
+    if (isLight && lightBrandsCache && lightBrandsCache.expiry > now) {
+      return NextResponse.json({ success: true, count: lightBrandsCache.data.length, brands: lightBrandsCache.data });
+    }
+    if (!isLight && fullBrandsCache && fullBrandsCache.expiry > now) {
+      return NextResponse.json({ success: true, count: fullBrandsCache.data.length, brands: fullBrandsCache.data });
+    }
+
+    let brands: any[] = [];
+    try {
+      if (isLight) {
+        const rawBrands = await prisma.brand.findMany({
+          select: {
+            id: true,
+            name: true,
+            tagline: true,
+            primaryColor: true,
+            defaultDomain: true,
+            officialPhoneDid: true,
+            officialSupportEmail: true,
+            chatConfig: {
+              select: {
+                visitorAlertSound: true,
+                messageAlertSound: true,
+              },
+            },
+          },
+          orderBy: { name: "asc" },
+        });
+        brands = rawBrands.map(b => ({
+          ...b,
+          visitorAlertSound: b.chatConfig?.visitorAlertSound || "doorbell",
+          messageAlertSound: b.chatConfig?.messageAlertSound || "chime_pulse",
+        }));
+        lightBrandsCache = { data: brands, expiry: now + 20000 };
+      } else {
+        const rawBrands = await prisma.brand.findMany({
+          include: {
+            chatConfig: {
+              select: {
+                widgetPrimaryColor: true,
+                visitorAlertSound: true,
+                messageAlertSound: true,
+              },
+            },
+            _count: {
+              select: {
+                leads: true,
+                visitors: true,
+                brandPersonas: true,
+              },
+            },
+          },
+          orderBy: { name: "asc" },
+        });
+        brands = rawBrands.map(b => ({
+          ...b,
+          visitorAlertSound: b.chatConfig?.visitorAlertSound || "doorbell",
+          messageAlertSound: b.chatConfig?.messageAlertSound || "chime_pulse",
+        }));
+        fullBrandsCache = { data: brands, expiry: now + 10000 };
+      }
+    } catch {
+      brands = [];
+    }
+
+    return NextResponse.json({ success: true, count: brands.length, brands });
+  } catch (error) {
+    return NextResponse.json({ success: true, count: 0, brands: [] });
+  }
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const sessionUser = await getSessionUser();
+    if (!sessionUser || sessionUser.role !== "owner") {
+      return NextResponse.json(
+        { success: false, error: "Only the Agency Owner can create new brands." },
+        { status: 403 }
+      );
+    }
+
+    const body = await req.json();
+    const {
+      name,
+      tagline,
+      primaryColor,
+      defaultDomain,
+      legalEntityName,
+      registeredAddress,
+      registeredCity,
+      registeredState,
+      registeredZip,
+      officialPhoneDid,
+      officialSupportEmail,
+      officialContractsEmail,
+      governingState,
+      defaultSignerTitle,
+    } = body;
+
+    if (!name?.trim() || !defaultDomain?.trim()) {
+      return NextResponse.json(
+        { success: false, error: "Brand Name and Default Domain are required." },
+        { status: 400 }
+      );
+    }
+
+    const brand = await prisma.brand.create({
+      data: {
+        name: name.trim(),
+        tagline: tagline?.trim() || "Full-Service Book Publishing & Editorial",
+        primaryColor: primaryColor || "#4f46e5",
+        defaultDomain: defaultDomain.trim().toLowerCase(),
+        legalEntityName: legalEntityName?.trim() || `${name.trim()} LLC`,
+        registeredAddress: registeredAddress?.trim() || "1209 Orange Street, Suite 400",
+        registeredCity: registeredCity?.trim() || "Wilmington",
+        registeredState: registeredState?.trim() || "DE",
+        registeredZip: registeredZip?.trim() || "19801",
+        officialPhoneDid: officialPhoneDid?.trim() || "+1 (302) 555-0100",
+        officialSupportEmail: officialSupportEmail?.trim() || `support@${defaultDomain.trim().toLowerCase()}`,
+        officialContractsEmail: officialContractsEmail?.trim() || `contracts@${defaultDomain.trim().toLowerCase()}`,
+        governingState: governingState?.trim() || "State of Delaware",
+        defaultSignerTitle: defaultSignerTitle?.trim() || "Managing Director & Authorized Legal Signatory",
+      },
+    });
+
+    invalidateBrandsCache();
+    return NextResponse.json({ success: true, brand }, { status: 201 });
+  } catch (error) {
+    return NextResponse.json(
+      { success: false, error: error instanceof Error ? error.message : "Failed to create brand" },
+      { status: 500 }
+    );
+  }
+}
+
+export async function PATCH(req: NextRequest) {
+  try {
+    const sessionUser = await getSessionUser();
+    if (!sessionUser || sessionUser.role !== "owner") {
+      return NextResponse.json(
+        { success: false, error: "Only the Agency Owner can update brands." },
+        { status: 403 }
+      );
+    }
+
+    const body = await req.json();
+    const { brands } = body;
+
+    if (Array.isArray(brands)) {
+      for (const b of brands) {
+        if (!b.id) continue;
+        try {
+          await prisma.brand.update({
+            where: { id: b.id },
+            data: {
+              name: b.name?.trim(),
+              primaryColor: b.primaryColor?.trim() || "#4f46e5",
+              tagline: b.tagline?.trim(),
+              defaultDomain: b.defaultDomain?.trim().toLowerCase(),
+              legalEntityName: b.legalEntityName?.trim(),
+              registeredAddress: b.registeredAddress?.trim(),
+              registeredCity: b.registeredCity?.trim(),
+              registeredState: b.registeredState?.trim(),
+              registeredZip: b.registeredZip?.trim(),
+              officialPhoneDid: b.officialPhoneDid?.trim(),
+              officialSupportEmail: b.officialSupportEmail?.trim(),
+              officialContractsEmail: b.officialContractsEmail?.trim(),
+              governingState: b.governingState?.trim(),
+              defaultSignerTitle: b.defaultSignerTitle?.trim(),
+            },
+          });
+
+          // Also keep chatConfig widgetPrimaryColor and sound alert preferences in sync
+          const visitorSound = typeof b.visitorAlertSound === "string" && b.visitorAlertSound.trim()
+            ? b.visitorAlertSound.trim()
+            : undefined;
+          const messageSound = typeof b.messageAlertSound === "string" && b.messageAlertSound.trim()
+            ? b.messageAlertSound.trim()
+            : undefined;
+
+          await prisma.brandChatConfig.upsert({
+            where: { brandId: b.id },
+            create: {
+              brandId: b.id,
+              widgetPrimaryColor: b.primaryColor?.trim() || "#4f46e5",
+              visitorAlertSound: visitorSound || "doorbell",
+              messageAlertSound: messageSound || "chime_pulse",
+            },
+            update: {
+              widgetPrimaryColor: b.primaryColor?.trim() || "#4f46e5",
+              ...(visitorSound ? { visitorAlertSound: visitorSound } : {}),
+              ...(messageSound ? { messageAlertSound: messageSound } : {}),
+            },
+          });
+        } catch {
+          // ignore individual update errors
+        }
+      }
+    }
+
+    invalidateBrandsCache();
+    return NextResponse.json({ success: true });
+  } catch (error) {
+    return NextResponse.json(
+      { success: false, error: error instanceof Error ? error.message : "Failed to update brands" },
+      { status: 500 }
+    );
+  }
+}
+
