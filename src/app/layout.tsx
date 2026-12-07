@@ -4,6 +4,7 @@ import { ToastProvider } from "@/context/ToastContext";
 import { AuthProvider } from "@/context/AuthContext";
 import { TabNavigationProvider } from "@/context/TabNavigationContext";
 import { RealtimeProvider } from "@/context/RealtimeContext";
+import { VoiceCallProvider } from "@/context/VoiceCallContext";
 import { RadarNotificationProvider } from "@/context/RadarNotificationContext";
 import { AppShell } from "@/components/layout/AppShell";
 
@@ -23,11 +24,13 @@ export default function RootLayout({
         <ToastProvider>
           <AuthProvider>
             <RealtimeProvider>
-              <TabNavigationProvider>
-                <RadarNotificationProvider>
-                  <AppShell>{children}</AppShell>
-                </RadarNotificationProvider>
-              </TabNavigationProvider>
+              <VoiceCallProvider>
+                <TabNavigationProvider>
+                  <RadarNotificationProvider>
+                    <AppShell>{children}</AppShell>
+                  </RadarNotificationProvider>
+                </TabNavigationProvider>
+              </VoiceCallProvider>
             </RealtimeProvider>
           </AuthProvider>
         </ToastProvider>

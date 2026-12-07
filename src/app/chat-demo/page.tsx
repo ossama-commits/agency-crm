@@ -18,11 +18,41 @@ import {
   Headphones,
   Download,
   ExternalLink,
+  PhoneCall,
+  PhoneOff,
+  PhoneIncoming,
+  PhoneMissed,
+  Mic,
+  MicOff,
+  Volume2,
 } from "lucide-react";
-import { initAudioUnlock, playNewMessageAlert } from "@/utils/audioAlerts";
+import {
+  initAudioUnlock,
+  playNewMessageAlert,
+  unlockAudioManually,
+  startIncomingCallRingtone,
+  stopCallTones,
+} from "@/utils/audioAlerts";
+import {
+  fetchIceServers,
+  requestMicrophoneStream,
+  addBufferedIceCandidate,
+  flushIceCandidateQueue,
+  createAudioLevelMonitor,
+  formatCallDuration,
+} from "@/lib/webrtcCall";
 import type { ChatFileAttachment } from "@/types/radar";
 import { ChatRichCard } from "@/components/radar/ChatRichCard";
 import { buildSelectionResponseAttachment, isRichCardAttachment } from "@/lib/chatCards";
+
+interface VisitorVoiceCallState {
+  callId: string;
+  callerName: string;
+  status: "ringing" | "connecting" | "connected";
+  isMuted: boolean;
+  remoteMuted: boolean;
+  durationSeconds: number;
+}
 
 interface PublicMessage {
   id: string;
@@ -207,6 +237,26 @@ export default function ChatDemoPage() {
   const [isLandingComplete, setIsLandingComplete] = useState<boolean>(false);
   const visitorIdRef = useRef<string>(visitorId);
   visitorIdRef.current = visitorId;
+
+  // Online Voice Call (WebRTC) State & Refs
+  const [visitorCall, setVisitorCall] = useState<VisitorVoiceCallState | null>(null);
+  const [callStatusError, setCallStatusError] = useState<string | null>(null);
+  const [visitorMicLevel, setVisitorMicLevel] = useState<number>(0);
+  const [visitorRemoteLevel, setVisitorRemoteLevel] = useState<number>(0);
+  const visitorCallRef = useRef<VisitorVoiceCallState | null>(null);
+  visitorCallRef.current = visitorCall;
+  const activeBrandNameRef = useRef<string>(activeBrand.name);
+  activeBrandNameRef.current = activeBrand.name;
+  const pcRef = useRef<RTCPeerConnection | null>(null);
+  const localStreamRef = useRef<MediaStream | null>(null);
+  const remoteStreamRef = useRef<MediaStream | null>(null);
+  const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
+  const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
+  const durationTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const stopRingtoneRef = useRef<(() => void) | null>(null);
+  const stopLocalMeterRef = useRef<(() => void) | null>(null);
+  const stopRemoteMeterRef = useRef<(() => void) | null>(null);
+  const handleCallSignalRef = useRef<(data: any) => void>(() => {});
 
   // Auto-scroll on new message
   useEffect(() => {
@@ -544,6 +594,11 @@ export default function ChatDemoPage() {
                 });
               }
             }
+
+            // 3. WebRTC Online Voice Call Signaling
+            if (typeof data.type === "string" && data.type.startsWith("call:")) {
+              handleCallSignalRef.current(data);
+            }
           } catch {}
         };
 
@@ -570,10 +625,27 @@ export default function ChatDemoPage() {
     };
   }, [visitorId, isBlocked, isLandingComplete]);
 
-  // 3b. Immediate page exit beacon
+  // 3b. Immediate page exit beacon + active voice call teardown
   useEffect(() => {
     const handleLeave = () => {
       const vId = visitorIdRef.current;
+      const active = visitorCallRef.current;
+      if (active && wsRef.current && wsRef.current.readyState === WebSocket.OPEN && vId) {
+        try {
+          wsRef.current.send(
+            JSON.stringify({
+              type: "call:end",
+              room: `visitor_${vId}`,
+              payload: {
+                callId: active.callId,
+                visitorId: vId,
+                senderType: "visitor",
+                reason: "visitor_disconnected",
+              },
+            })
+          );
+        } catch {}
+      }
       if (!vId) return;
       const payload = JSON.stringify({ action: "leave_page", visitorId: vId });
       if (typeof navigator !== "undefined" && navigator.sendBeacon) {
@@ -596,6 +668,373 @@ export default function ChatDemoPage() {
       window.removeEventListener("beforeunload", handleLeave);
     };
   }, []);
+
+  // 3c. WebRTC Voice Call Handlers & Hardware Cleanup
+  const stopCallAudioTimersAndStreams = (clearState = true) => {
+    try {
+      stopRingtoneRef.current?.();
+    } catch {}
+    stopRingtoneRef.current = null;
+    stopCallTones();
+
+    if (durationTimerRef.current) {
+      clearInterval(durationTimerRef.current);
+      durationTimerRef.current = null;
+    }
+
+    try {
+      stopLocalMeterRef.current?.();
+    } catch {}
+    stopLocalMeterRef.current = null;
+
+    try {
+      stopRemoteMeterRef.current?.();
+    } catch {}
+    stopRemoteMeterRef.current = null;
+
+    setVisitorMicLevel(0);
+    setVisitorRemoteLevel(0);
+
+    if (localStreamRef.current) {
+      localStreamRef.current.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {}
+      });
+      localStreamRef.current = null;
+    }
+
+    if (remoteStreamRef.current) {
+      remoteStreamRef.current.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {}
+      });
+      remoteStreamRef.current = null;
+    }
+
+    if (remoteAudioRef.current) {
+      try {
+        remoteAudioRef.current.pause();
+        remoteAudioRef.current.srcObject = null;
+      } catch {}
+    }
+
+    if (pcRef.current) {
+      try {
+        pcRef.current.onicecandidate = null;
+        pcRef.current.ontrack = null;
+        pcRef.current.onconnectionstatechange = null;
+        pcRef.current.close();
+      } catch {}
+      pcRef.current = null;
+    }
+
+    pendingIceRef.current = [];
+
+    if (typeof document !== "undefined") {
+      document.title = `${activeBrandNameRef.current} | Live Publishing Consultation`;
+    }
+
+    if (clearState) {
+      visitorCallRef.current = null;
+      setVisitorCall(null);
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      stopCallAudioTimersAndStreams(false);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const sendVisitorCallSignal = (type: string, payload: Record<string, any>) => {
+    const vId = visitorIdRef.current;
+    if (!vId || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return false;
+    try {
+      wsRef.current.send(
+        JSON.stringify({
+          type,
+          room: `visitor_${vId}`,
+          payload: {
+            ...payload,
+            visitorId: vId,
+          },
+        })
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const startCallDurationCounter = (callId: string) => {
+    if (durationTimerRef.current) return;
+    durationTimerRef.current = setInterval(() => {
+      setVisitorCall((prev) =>
+        prev && prev.callId === callId
+          ? { ...prev, status: "connected", durationSeconds: prev.durationSeconds + 1 }
+          : prev
+      );
+    }, 1000);
+  };
+
+  handleCallSignalRef.current = async (data: any) => {
+    const payload = data?.payload || {};
+    const incomingCallId = payload.callId as string | undefined;
+    if (!incomingCallId) return;
+
+    if (data.type === "call:invite") {
+      if (visitorCallRef.current && visitorCallRef.current.callId !== incomingCallId) {
+        return;
+      }
+      stopCallAudioTimersAndStreams(false);
+      setCallStatusError(null);
+      const nextCall: VisitorVoiceCallState = {
+        callId: incomingCallId,
+        callerName: payload.callerPersona || payload.callerName || assignedRep || "Publishing Specialist",
+        status: "ringing",
+        isMuted: false,
+        remoteMuted: false,
+        durationSeconds: 0,
+      };
+      visitorCallRef.current = nextCall;
+      setVisitorCall(nextCall);
+      stopRingtoneRef.current = startIncomingCallRingtone();
+
+      if (typeof document !== "undefined") {
+        document.title = `📞 Incoming Voice Call — ${activeBrandNameRef.current}`;
+      }
+      if (typeof window !== "undefined" && window.parent !== window) {
+        try {
+          window.parent.postMessage({ type: "omniflow:incoming_call", callId: incomingCallId }, "*");
+        } catch {}
+      }
+      return;
+    }
+
+    const active = visitorCallRef.current;
+    if (!active || active.callId !== incomingCallId) return;
+
+    if (data.type === "call:offer" && payload.sdp && pcRef.current) {
+      try {
+        await pcRef.current.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+        await flushIceCandidateQueue(pcRef.current, pendingIceRef.current);
+        const answer = await pcRef.current.createAnswer();
+        await pcRef.current.setLocalDescription(answer);
+        sendVisitorCallSignal("call:answer", {
+          callId: incomingCallId,
+          sdp: pcRef.current.localDescription,
+        });
+      } catch (err) {
+        console.error("Failed handling voice call offer:", err);
+        sendVisitorCallSignal("call:end", {
+          callId: incomingCallId,
+          senderType: "visitor",
+          reason: "sdp_error",
+        });
+        stopCallAudioTimersAndStreams(true);
+        setCallStatusError("Unable to establish voice audio link. Please try again.");
+      }
+      return;
+    }
+
+    if (data.type === "call:ice" && (!payload.senderType || payload.senderType === "rep") && payload.candidate) {
+      await addBufferedIceCandidate(pcRef.current, pendingIceRef.current, payload.candidate);
+      return;
+    }
+
+    if (data.type === "call:mute_state" && (!payload.senderType || payload.senderType === "rep")) {
+      const mutedFlag = payload.muted ?? payload.isMuted;
+      setVisitorCall((prev) =>
+        prev && prev.callId === incomingCallId
+          ? { ...prev, remoteMuted: Boolean(mutedFlag) }
+          : prev
+      );
+      return;
+    }
+
+    if (data.type === "call:taken") {
+      stopCallAudioTimersAndStreams(true);
+      setCallStatusError("Voice call was answered in another open tab.");
+      return;
+    }
+
+    if (data.type === "call:end") {
+      const reason = payload.reason as string | undefined;
+      stopCallAudioTimersAndStreams(true);
+      if (reason === "rep_disconnected") {
+        setCallStatusError("Call ended because the specialist disconnected.");
+      } else if (reason === "no_answer") {
+        setCallStatusError("Missed voice call from specialist.");
+      } else if (reason === "connection_failed") {
+        setCallStatusError("Voice connection dropped. Please check your network.");
+      }
+    }
+  };
+
+  const handleAcceptVoiceCall = async () => {
+    const active = visitorCallRef.current;
+    if (!active) return;
+
+    try {
+      stopRingtoneRef.current?.();
+    } catch {}
+    stopRingtoneRef.current = null;
+    stopCallTones();
+    unlockAudioManually();
+    setCallStatusError(null);
+
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+      stopCallAudioTimersAndStreams(true);
+      setCallStatusError("Connection to chat server was lost. Refresh and try again.");
+      return;
+    }
+
+    const callId = active.callId;
+    const micResult = await requestMicrophoneStream();
+    if (!micResult.stream) {
+      sendVisitorCallSignal("call:decline", {
+        callId,
+        reason: micResult.errorCode === "not_found" ? "no_microphone" : "mic_denied",
+      });
+      stopCallAudioTimersAndStreams(true);
+      setCallStatusError(micResult.error || "Microphone permission is required to answer.");
+      return;
+    }
+
+    // Abort cleanly if the call was cancelled while waiting on the browser mic prompt
+    if (!visitorCallRef.current || visitorCallRef.current.callId !== callId) {
+      micResult.stream.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {}
+      });
+      return;
+    }
+
+    localStreamRef.current = micResult.stream;
+    stopLocalMeterRef.current = createAudioLevelMonitor(micResult.stream, setVisitorMicLevel);
+
+    setVisitorCall((prev) =>
+      prev && prev.callId === callId ? { ...prev, status: "connecting" } : prev
+    );
+
+    try {
+      const iceServers = await fetchIceServers();
+      if (!visitorCallRef.current || visitorCallRef.current.callId !== callId) {
+        stopCallAudioTimersAndStreams(true);
+        return;
+      }
+
+      const pc = new RTCPeerConnection({ iceServers });
+      pcRef.current = pc;
+
+      micResult.stream.getAudioTracks().forEach((track) => {
+        pc.addTrack(track, micResult.stream!);
+      });
+
+      pc.onicecandidate = (event) => {
+        if (event.candidate) {
+          sendVisitorCallSignal("call:ice", {
+            callId,
+            senderType: "visitor",
+            candidate: event.candidate.toJSON ? event.candidate.toJSON() : event.candidate,
+          });
+        }
+      };
+
+      pc.ontrack = (event) => {
+        const stream = event.streams?.[0] || new MediaStream([event.track]);
+        remoteStreamRef.current = stream;
+        if (remoteAudioRef.current) {
+          remoteAudioRef.current.srcObject = stream;
+          remoteAudioRef.current.play().catch(() => {});
+        }
+        try {
+          stopRemoteMeterRef.current?.();
+        } catch {}
+        stopRemoteMeterRef.current = createAudioLevelMonitor(stream, setVisitorRemoteLevel);
+        setVisitorCall((prev) =>
+          prev && prev.callId === callId ? { ...prev, status: "connected" } : prev
+        );
+        startCallDurationCounter(callId);
+      };
+
+      pc.onconnectionstatechange = () => {
+        const st = pc.connectionState;
+        if (st === "connected") {
+          setVisitorCall((prev) =>
+            prev && prev.callId === callId ? { ...prev, status: "connected" } : prev
+          );
+          startCallDurationCounter(callId);
+        } else if (st === "failed") {
+          sendVisitorCallSignal("call:end", {
+            callId,
+            senderType: "visitor",
+            reason: "connection_failed",
+          });
+          stopCallAudioTimersAndStreams(true);
+          setCallStatusError("Voice connection failed. Check network or firewall.");
+        }
+      };
+
+      const sent = sendVisitorCallSignal("call:accept", { callId });
+      if (!sent) {
+        stopCallAudioTimersAndStreams(true);
+        setCallStatusError("Could not confirm call acceptance with server.");
+      }
+    } catch (err) {
+      console.error("Error accepting voice call:", err);
+      sendVisitorCallSignal("call:end", {
+        callId,
+        senderType: "visitor",
+        reason: "webrtc_init_failed",
+      });
+      stopCallAudioTimersAndStreams(true);
+      setCallStatusError("Failed to initialize voice call audio.");
+    }
+  };
+
+  const handleDeclineVoiceCall = () => {
+    const active = visitorCallRef.current;
+    if (!active) return;
+    sendVisitorCallSignal("call:decline", {
+      callId: active.callId,
+      reason: "declined",
+    });
+    stopCallAudioTimersAndStreams(true);
+  };
+
+  const handleToggleVisitorMute = () => {
+    const active = visitorCallRef.current;
+    if (!active || !localStreamRef.current) return;
+    const nextMuted = !active.isMuted;
+    localStreamRef.current.getAudioTracks().forEach((track) => {
+      track.enabled = !nextMuted;
+    });
+    setVisitorCall((prev) =>
+      prev && prev.callId === active.callId ? { ...prev, isMuted: nextMuted } : prev
+    );
+    sendVisitorCallSignal("call:mute_state", {
+      callId: active.callId,
+      senderType: "visitor",
+      muted: nextMuted,
+      isMuted: nextMuted,
+    });
+  };
+
+  const handleEndVisitorCall = () => {
+    const active = visitorCallRef.current;
+    if (!active) return;
+    sendVisitorCallSignal("call:end", {
+      callId: active.callId,
+      senderType: "visitor",
+      reason: "hangup",
+    });
+    stopCallAudioTimersAndStreams(true);
+  };
 
   // 4. Live Debounced + WebSocket Sneak Peek Emitting
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -968,6 +1407,133 @@ export default function ChatDemoPage() {
           </div>
         )}
 
+        {/* Voice Call Notice / Error Banner */}
+        {callStatusError && !visitorCall && (
+          <div className="bg-amber-50 border-b border-amber-200 px-4 py-2 text-xs font-semibold text-amber-900 flex items-center justify-between animate-in fade-in">
+            <span className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>{callStatusError}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setCallStatusError(null)}
+              className="text-amber-700 hover:text-amber-900 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* INCOMING ONLINE VOICE CALL POPUP */}
+        {visitorCall && visitorCall.status === "ringing" && (
+          <div className="bg-gradient-to-r from-emerald-600 via-teal-600 to-emerald-700 text-white px-4 py-3.5 border-b border-emerald-500 shadow-lg animate-in fade-in">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-10 h-10 rounded-full bg-white/20 flex items-center justify-center shrink-0 animate-pulse">
+                  <PhoneIncoming className="w-5 h-5 text-white" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[10px] font-black uppercase tracking-wider text-emerald-100">
+                    Incoming Online Voice Call
+                  </div>
+                  <div className="text-sm font-extrabold truncate">
+                    {visitorCall.callerName} is calling you
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleDeclineVoiceCall}
+                  className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition shadow-sm flex items-center gap-1.5 cursor-pointer"
+                >
+                  <PhoneOff className="w-3.5 h-3.5" />
+                  Decline
+                </button>
+                <button
+                  type="button"
+                  onClick={handleAcceptVoiceCall}
+                  className="px-3.5 py-1.5 rounded-xl bg-white hover:bg-emerald-50 text-emerald-800 text-xs font-extrabold transition shadow-md flex items-center gap-1.5 cursor-pointer"
+                >
+                  <PhoneCall className="w-3.5 h-3.5" />
+                  Answer Call
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ACTIVE / CONNECTING ONLINE VOICE CALL BAR */}
+        {visitorCall && visitorCall.status !== "ringing" && (
+          <div className="bg-slate-900 text-white px-4 py-2.5 border-b border-slate-700 flex flex-wrap items-center justify-between gap-2 animate-in fade-in">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 flex items-center justify-center shrink-0">
+                <PhoneCall className={`w-4 h-4 ${visitorCall.status === "connecting" ? "animate-pulse" : ""}`} />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-extrabold truncate">
+                    {visitorCall.callerName}
+                  </span>
+                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                    {visitorCall.status === "connecting"
+                      ? "Connecting..."
+                      : formatCallDuration(visitorCall.durationSeconds)}
+                  </span>
+                  {visitorCall.remoteMuted && (
+                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                      Specialist muted
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-3 mt-1 text-[10px] text-slate-300">
+                  <span className="flex items-center gap-1">
+                    <Mic className="w-3 h-3 text-emerald-400" />
+                    <span className="w-14 h-1.5 bg-slate-700 rounded-full overflow-hidden inline-block">
+                      <span
+                        className="block h-full bg-emerald-400 transition-all duration-75"
+                        style={{ width: `${visitorCall.isMuted ? 0 : Math.min(100, Math.round(visitorMicLevel * 100))}%` }}
+                      />
+                    </span>
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <Volume2 className="w-3 h-3 text-sky-400" />
+                    <span className="w-14 h-1.5 bg-slate-700 rounded-full overflow-hidden inline-block">
+                      <span
+                        className="block h-full bg-sky-400 transition-all duration-75"
+                        style={{ width: `${Math.min(100, Math.round(visitorRemoteLevel * 100))}%` }}
+                      />
+                    </span>
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleToggleVisitorMute}
+                className={`px-2.5 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
+                  visitorCall.isMuted
+                    ? "bg-amber-500 hover:bg-amber-600 text-slate-950"
+                    : "bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700"
+                }`}
+              >
+                {visitorCall.isMuted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+                {visitorCall.isMuted ? "Unmute" : "Mute"}
+              </button>
+              <button
+                type="button"
+                onClick={handleEndVisitorCall}
+                className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition flex items-center gap-1.5 cursor-pointer"
+              >
+                <PhoneOff className="w-3.5 h-3.5" />
+                End Call
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* RESTRICTED / BLACKLISTED STATE */}
         {isBlocked ? (
           <div className="flex-1 p-8 bg-slate-50 flex flex-col items-center justify-center text-center space-y-4">
@@ -1107,12 +1673,34 @@ export default function ChatDemoPage() {
                   const isSystem = m.senderType === "system";
 
                   if (isSystem) {
+                    const isVoiceCallEvent = m.content.includes("[Voice Call]");
+                    const isMissedOrDeclined =
+                      isVoiceCallEvent &&
+                      (m.content.toLowerCase().includes("declined") ||
+                        m.content.toLowerCase().includes("missed") ||
+                        m.content.toLowerCase().includes("no answer"));
                     return (
                       <div key={m.id} className="flex items-center justify-center my-3 select-none">
                         <div className="flex-grow border-t border-slate-200/80"></div>
-                        <span className="mx-3 text-[11px] font-medium text-slate-500 bg-white/90 px-3 py-1 rounded-full border border-slate-200/80 flex items-center gap-1.5 shadow-2xs">
-                          <CheckCircle2 className="w-3 h-3 text-slate-400" />
-                          <span>{m.content}</span>
+                        <span
+                          className={`mx-3 text-[11px] font-medium px-3 py-1 rounded-full border flex items-center gap-1.5 shadow-2xs ${
+                            isVoiceCallEvent
+                              ? isMissedOrDeclined
+                                ? "bg-rose-50 text-rose-700 border-rose-200"
+                                : "bg-emerald-50 text-emerald-800 border-emerald-200"
+                              : "text-slate-500 bg-white/90 border-slate-200/80"
+                          }`}
+                        >
+                          {isVoiceCallEvent ? (
+                            isMissedOrDeclined ? (
+                              <PhoneMissed className="w-3 h-3 text-rose-500" />
+                            ) : (
+                              <PhoneCall className="w-3 h-3 text-emerald-600" />
+                            )
+                          ) : (
+                            <CheckCircle2 className="w-3 h-3 text-slate-400" />
+                          )}
+                          <span>{m.content.replace(/^📞\s*/, "")}</span>
                         </span>
                         <div className="flex-grow border-t border-slate-200/80"></div>
                       </div>
@@ -1413,6 +2001,9 @@ export default function ChatDemoPage() {
           </div>
         </div>
       )}
+
+      {/* Hidden audio element for incoming WebRTC voice stream */}
+      <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
     </div>
   );
 }

@@ -112,7 +112,7 @@
   iframe.id = "omniflow-chat-iframe";
   iframe.src = `${crmHost}/chat-demo?brandId=${encodeURIComponent(brandId)}&embedded=true`;
   iframe.title = "OmniFlow Live Chat";
-  iframe.setAttribute("allow", "clipboard-write");
+  iframe.setAttribute("allow", "microphone; autoplay; clipboard-write");
   windowEl.appendChild(iframe);
 
   // Floating Launcher Button
@@ -147,6 +147,16 @@
     } else {
       windowEl.classList.remove("open");
       btn.innerHTML = chatIconHtml;
+    }
+  });
+
+  window.addEventListener("message", function (event) {
+    if (event.data && event.data.type === "omniflow:incoming_call") {
+      if (!isOpen) {
+        isOpen = true;
+        windowEl.classList.add("open");
+        btn.innerHTML = closeIconHtml;
+      }
     }
   });
 

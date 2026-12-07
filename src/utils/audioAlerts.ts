@@ -606,3 +606,91 @@ export function playNegativeCsatAlert() {
   });
 }
 
+let activeCallToneInterval: ReturnType<typeof setInterval> | null = null;
+let activeCallToneAudio: HTMLAudioElement | null = null;
+
+/** Stops any ongoing incoming ringtone or outgoing ringback pulse immediately. */
+export function stopCallTones(): void {
+  if (activeCallToneInterval) {
+    clearInterval(activeCallToneInterval);
+    activeCallToneInterval = null;
+  }
+  if (activeCallToneAudio) {
+    try {
+      activeCallToneAudio.pause();
+      activeCallToneAudio.currentTime = 0;
+    } catch {}
+  }
+}
+
+function playSingleRingBurst(isIncoming: boolean) {
+  const notes = isIncoming
+    ? [
+        { freq: 659.25, dur: 0.14, vol: 0.35 },
+        { freq: 880.0, dur: 0.16, vol: 0.38 },
+        { freq: 0, dur: 0.06, vol: 0 },
+        { freq: 659.25, dur: 0.14, vol: 0.35 },
+        { freq: 880.0, dur: 0.22, vol: 0.4 },
+      ]
+    : [
+        { freq: 440.0, dur: 0.35, vol: 0.18 },
+        { freq: 480.0, dur: 0.35, vol: 0.16 },
+      ];
+
+  try {
+    const ctx = getAudioContext();
+    if (ctx && ctx.state === "running") {
+      const now = ctx.currentTime;
+      let offset = 0;
+      for (const n of notes) {
+        if (n.freq > 0 && n.vol > 0) {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = isIncoming ? "triangle" : "sine";
+          osc.frequency.setValueAtTime(n.freq, now + offset);
+          gain.gain.setValueAtTime(0.001, now + offset);
+          gain.gain.exponentialRampToValueAtTime(n.vol, now + offset + 0.015);
+          gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + n.dur);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(now + offset);
+          osc.stop(now + offset + n.dur + 0.03);
+        }
+        offset += n.dur;
+      }
+      return;
+    }
+    const uri = generateWavDataUri(
+      notes.map((n) => ({ freq: n.freq || 1, dur: n.dur, vol: n.freq ? n.vol : 0 }))
+    );
+    if (!activeCallToneAudio) {
+      activeCallToneAudio = new Audio(uri);
+    } else {
+      activeCallToneAudio.src = uri;
+    }
+    activeCallToneAudio.volume = isIncoming ? 0.85 : 0.45;
+    activeCallToneAudio.play().catch(() => {});
+  } catch {}
+}
+
+/** Starts repeating incoming voice call ringtone (used on website visitor side). */
+export function startIncomingCallRingtone(): () => void {
+  stopCallTones();
+  playSingleRingBurst(true);
+  activeCallToneInterval = setInterval(() => {
+    playSingleRingBurst(true);
+  }, 2400);
+  return stopCallTones;
+}
+
+/** Starts subtle repeating ringback pulse while waiting for visitor to accept. */
+export function startOutgoingRingbackTone(): () => void {
+  stopCallTones();
+  playSingleRingBurst(false);
+  activeCallToneInterval = setInterval(() => {
+    playSingleRingBurst(false);
+  }, 2800);
+  return stopCallTones;
+}
+
+

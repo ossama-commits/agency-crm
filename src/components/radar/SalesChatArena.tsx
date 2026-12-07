@@ -14,6 +14,8 @@ import {
 import { StaffUser } from "@/types/auth";
 import { useAuth } from "@/context/AuthContext";
 import { useRealtime } from "@/context/RealtimeContext";
+import { useVoiceCall } from "@/context/VoiceCallContext";
+import { formatCallDuration } from "@/lib/webrtcCall";
 import { WorkSamplesModal } from "@/components/radar/WorkSamplesModal";
 import { AddLeadModal } from "@/components/radar/AddLeadModal";
 import { SendContractModal, buildLeadContextFromLead } from "@/components/contracts/SendContractModal";
@@ -83,6 +85,12 @@ import {
   Package,
   Loader2,
   ListChecks,
+  PhoneCall,
+  PhoneOff,
+  PhoneMissed,
+  Mic,
+  MicOff,
+  Volume2,
 } from "lucide-react";
 
 interface SalesChatArenaProps {
@@ -175,6 +183,7 @@ export function SalesChatArena({
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
   const { joinRoom, leaveRoom, emit, on } = useRealtime();
+  const { activeCall, startVoiceCall, endVoiceCall, toggleMute } = useVoiceCall();
   const [livePresence, setLivePresence] = useState<{ isOnline?: boolean; isTabFocused?: boolean; tabStatus?: string } | null>(null);
   const [liveTypingText, setLiveTypingText] = useState<string | null>(visitor?.typingText || null);
   const [acknowledgedReturnTs, setAcknowledgedReturnTs] = useState<number>(0);
@@ -871,13 +880,68 @@ export function SalesChatArena({
           </div>
         </div>
 
-        {/* Right: Action Notice, 3-Dots Menu, Window Controls */}
+        {/* Right: Action Notice, Online Voice Call, 3-Dots Menu, Window Controls */}
         <div className="flex items-center gap-1.5 shrink-0 ml-1">
           {actionNotice && (
             <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-lg border border-emerald-200 animate-in fade-in hidden sm:inline-block">
               {actionNotice}
             </span>
           )}
+
+          {/* Direct Online Voice Call Button (WebRTC Browser Call) */}
+          {(() => {
+            const isVisOnline = livePresence?.isOnline !== undefined ? livePresence.isOnline : visitor.isOnline;
+            const isThisOnCall = Boolean(activeCall && activeCall.visitorId === visitor.id);
+            const isAnotherOnCall = Boolean(activeCall && activeCall.visitorId !== visitor.id);
+            if (isThisOnCall && activeCall) {
+              return (
+                <button
+                  type="button"
+                  onClick={() => endVoiceCall()}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-bold transition cursor-pointer shadow-2xs"
+                  title="End active voice call"
+                >
+                  <PhoneOff className="w-3 h-3" />
+                  <span>
+                    {activeCall.state === "connected"
+                      ? formatCallDuration(activeCall.durationSeconds)
+                      : "End Call"}
+                  </span>
+                </button>
+              );
+            }
+            const disabledReason = !canChat
+              ? "Join as Co-Agent to call this claimed lead"
+              : !isVisOnline
+              ? "Visitor is offline — online voice call unavailable"
+              : isAnotherOnCall
+              ? "Finish your current call before starting another"
+              : "";
+            return (
+              <button
+                type="button"
+                disabled={Boolean(disabledReason)}
+                onClick={() =>
+                  startVoiceCall({
+                    visitorId: visitor.id,
+                    visitorName: displayName,
+                    brandName: visitor.brandName || "Publishing Desk",
+                    callerPersona: currentPersona,
+                    isVisitorOnline: Boolean(isVisOnline),
+                  })
+                }
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[10px] font-bold transition ${
+                  disabledReason
+                    ? "bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed"
+                    : "bg-emerald-50 hover:bg-emerald-100 border-emerald-200 text-emerald-700 cursor-pointer shadow-2xs"
+                }`}
+                title={disabledReason || `Call ${displayName} online on website`}
+              >
+                <PhoneCall className="w-3 h-3" />
+                {!isCompactMode && <span>Voice Call</span>}
+              </button>
+            );
+          })()}
 
           {/* 3-Dots Menu Button */}
           <div className="relative">
@@ -1131,7 +1195,62 @@ export function SalesChatArena({
 
                     <div className="h-px bg-slate-100 my-1" />
 
-                    {/* CALL AUTHOR */}
+                    {/* ONLINE VOICE CALL (Direct Browser Audio via Website Widget) */}
+                    {(() => {
+                      const isVisOnline = livePresence?.isOnline !== undefined ? livePresence.isOnline : visitor.isOnline;
+                      const isThisOnCall = Boolean(activeCall && activeCall.visitorId === visitor.id);
+                      const isAnotherOnCall = Boolean(activeCall && activeCall.visitorId !== visitor.id);
+                      const cantCall = !canChat || !isVisOnline || isAnotherOnCall;
+                      return (
+                        <button
+                          type="button"
+                          disabled={cantCall && !isThisOnCall}
+                          onClick={() => {
+                            setIsMenuOpen(false);
+                            if (isThisOnCall) {
+                              endVoiceCall();
+                            } else {
+                              startVoiceCall({
+                                visitorId: visitor.id,
+                                visitorName: displayName,
+                                brandName: visitor.brandName || "Publishing Desk",
+                                callerPersona: currentPersona,
+                                isVisitorOnline: Boolean(isVisOnline),
+                              });
+                            }
+                          }}
+                          className={`w-full text-left px-3 py-2 rounded-xl flex items-center gap-2 transition font-medium ${
+                            isThisOnCall
+                              ? "text-rose-700 hover:bg-rose-50 cursor-pointer"
+                              : cantCall
+                              ? "text-slate-400 bg-slate-50/50 cursor-not-allowed"
+                              : "text-emerald-700 hover:bg-emerald-50 cursor-pointer"
+                          }`}
+                        >
+                          {isThisOnCall ? (
+                            <PhoneOff className="w-4 h-4 text-rose-600 shrink-0" />
+                          ) : (
+                            <PhoneCall className="w-4 h-4 text-emerald-600 shrink-0" />
+                          )}
+                          <div className="min-w-0">
+                            <span className="block font-bold">
+                              {isThisOnCall ? "End Active Online Voice Call" : "Start Online Voice Call"}
+                            </span>
+                            <span className="block text-[10px] font-normal truncate opacity-85">
+                              {isThisOnCall
+                                ? "Hang up active website audio session"
+                                : !isVisOnline
+                                ? "Visitor is offline right now"
+                                : !canChat
+                                ? "Join as Co-Agent first to call"
+                                : "Rings visitor directly in website chat"}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })()}
+
+                    {/* CALL AUTHOR PHONE NUMBER */}
                     <button
                       type="button"
                       onClick={() => {
@@ -1147,7 +1266,7 @@ export function SalesChatArena({
                     >
                       <Phone className="w-4 h-4 text-indigo-600 shrink-0" />
                       <div className="min-w-0">
-                        <span className="block font-bold">Call Author</span>
+                        <span className="block font-bold">Dial Phone Number</span>
                         {visitor.phone && (
                           <span className="block text-[10px] text-slate-500 font-normal truncate">
                             {visitor.phone}
@@ -1258,6 +1377,90 @@ export function SalesChatArena({
           )}
         </div>
       </div>
+
+      {/* 2B. Live In-Chat Online Voice Call Bar */}
+      {activeCall && activeCall.visitorId === visitor.id && (
+        <div className="px-3.5 py-2 bg-slate-900 text-white border-b border-slate-800 flex items-center justify-between gap-2.5 shrink-0 animate-in fade-in">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div
+              className={`w-7 h-7 rounded-xl flex items-center justify-center shrink-0 ${
+                activeCall.state === "connected"
+                  ? "bg-emerald-500/20 text-emerald-400 border border-emerald-400/30"
+                  : "bg-indigo-500/20 text-indigo-300 border border-indigo-400/30"
+              }`}
+            >
+              <PhoneCall className={`w-3.5 h-3.5 ${activeCall.state === "ringing" ? "animate-bounce" : ""}`} />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-extrabold tracking-tight">
+                  {activeCall.state === "requesting_mic"
+                    ? "Requesting Microphone Access..."
+                    : activeCall.state === "ringing"
+                    ? "Ringing Visitor on Website..."
+                    : activeCall.state === "connecting"
+                    ? "Connecting Voice Audio..."
+                    : `Voice Call Connected • ${formatCallDuration(activeCall.durationSeconds)}`}
+                </span>
+                {activeCall.isRemoteMuted && activeCall.state === "connected" && (
+                  <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-300 border border-amber-400/30">
+                    Visitor Muted
+                  </span>
+                )}
+              </div>
+              {activeCall.state === "connected" && (
+                <div className="flex items-center gap-2 text-[10px] text-slate-300 mt-0.5">
+                  <span className="inline-flex items-center gap-1">
+                    <Mic className="w-2.5 h-2.5 text-emerald-400" />
+                    <span>Mic</span>
+                    <span className="w-10 h-1 rounded-full bg-slate-700 overflow-hidden inline-block">
+                      <span
+                        className="block h-full bg-emerald-400 transition-all"
+                        style={{ width: `${Math.max(8, activeCall.localAudioLevel)}%` }}
+                      />
+                    </span>
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <Volume2 className="w-2.5 h-2.5 text-sky-400" />
+                    <span>Visitor</span>
+                    <span className="w-10 h-1 rounded-full bg-slate-700 overflow-hidden inline-block">
+                      <span
+                        className="block h-full bg-sky-400 transition-all"
+                        style={{ width: `${Math.max(8, activeCall.remoteAudioLevel)}%` }}
+                      />
+                    </span>
+                  </span>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={toggleMute}
+              className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold flex items-center gap-1 cursor-pointer transition ${
+                activeCall.isMuted
+                  ? "bg-amber-500/20 border-amber-400/40 text-amber-200"
+                  : "bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200"
+              }`}
+              title={activeCall.isMuted ? "Unmute your mic" : "Mute your mic"}
+            >
+              {activeCall.isMuted ? <MicOff className="w-3 h-3" /> : <Mic className="w-3 h-3" />}
+              <span>{activeCall.isMuted ? "Unmute" : "Mute"}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => endVoiceCall()}
+              className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-extrabold flex items-center gap-1 cursor-pointer transition"
+              title="Hang up voice call"
+            >
+              <PhoneOff className="w-3 h-3" />
+              <span>End</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* 2C. Repeat Visitor Past Chat History Accordion */}
       {floorSettings?.enableRepeatVisitorHistory !== false && pastVisitorSessions.length > 0 && (
@@ -1514,6 +1717,7 @@ export function SalesChatArena({
               msg.content?.startsWith("[Floor Coverage Required]") ||
               msg.content?.startsWith("[Lead Created]") ||
               msg.content?.startsWith("[Auto-Transcript Dispatched]") ||
+              msg.content?.includes("[Voice Call]") ||
               msg.content?.includes("joined the chat") ||
               msg.content?.includes("joined the conversation");
 
@@ -1529,6 +1733,7 @@ export function SalesChatArena({
                 .replace(/^\[Floor Coverage Required\]:\s*/i, "Floor coverage: ")
                 .replace(/^\[Lead Created\]:\s*/i, "")
                 .replace(/^\[Auto-Transcript Dispatched\]:\s*/i, "")
+                .replace(/^📞\s*\[Voice Call\]:\s*/i, "")
                 .replace(/\s*Available closers please assist\.?/i, "")
                 .replace(/\s+has joined the conversation as co-agent\.?/i, " joined the chat")
                 .replace(/\s+(?:has\s+)?left the chat session\.?/i, " left the chat")
@@ -1570,6 +1775,16 @@ export function SalesChatArena({
                 iconColor = "text-sky-600";
                 badgeBorder = "border-sky-200/80";
                 badgeBg = "bg-sky-50/80";
+              } else if (/declined.*voice call|missed.*voice call|could not connect|cancelled.*voice call/i.test(msg.content)) {
+                EventIcon = PhoneMissed;
+                iconColor = "text-rose-600";
+                badgeBorder = "border-rose-200/90";
+                badgeBg = "bg-rose-50/90";
+              } else if (/voice call/i.test(msg.content)) {
+                EventIcon = PhoneCall;
+                iconColor = "text-emerald-600";
+                badgeBorder = "border-emerald-200/90";
+                badgeBg = "bg-emerald-50/90";
               } else if (/resolved|closed/i.test(msg.content)) {
                 EventIcon = CheckCircle2;
                 iconColor = "text-emerald-600";

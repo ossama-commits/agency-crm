@@ -17,6 +17,9 @@ class RealtimeWsHub {
     this.socketRooms = new Map();
     this.clients = new Map();
     this.visitorPresence = new Map();
+    this.activeCalls = new Map(); // callId -> call session metadata
+    this.visitorActiveCall = new Map(); // visitorId -> callId
+    this.userActiveCall = new Map(); // userId -> callId
   }
 
   registerClient(ws, meta = {}) {
@@ -39,6 +42,52 @@ class RealtimeWsHub {
     }
 
     return fullMeta;
+  }
+
+  hasConnectedVisitorSocket(visitorId) {
+    for (const [ws, meta] of this.clients) {
+      if (meta.role === "visitor" && meta.visitorId === visitorId && ws.readyState === 1) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  sendToSocket(ws, type, payload) {
+    if (ws && ws.readyState === 1) {
+      try {
+        ws.send(JSON.stringify({ type, payload, timestamp: Date.now() }));
+      } catch (err) {
+        console.error("[WsHub] sendToSocket failed:", err);
+      }
+    }
+  }
+
+  cleanupCall(callId, endReason, notifyRemaining = true) {
+    const call = this.activeCalls.get(callId);
+    if (!call) return null;
+    if (call.ringTimeout) {
+      clearTimeout(call.ringTimeout);
+    }
+    this.activeCalls.delete(callId);
+    if (this.visitorActiveCall.get(call.visitorId) === callId) {
+      this.visitorActiveCall.delete(call.visitorId);
+    }
+    if (call.callerUserId && this.userActiveCall.get(call.callerUserId) === callId) {
+      this.userActiveCall.delete(call.callerUserId);
+    }
+    if (notifyRemaining) {
+      const endPayload = {
+        callId: call.callId,
+        visitorId: call.visitorId,
+        reason: endReason || "ended",
+        callerUserId: call.callerUserId,
+        callerTabId: call.callerTabId,
+      };
+      this.broadcastToRoom(`visitor_${call.visitorId}`, "call:end", endPayload);
+      this.sendToSocket(call.callerWs, "call:end", endPayload);
+    }
+    return call;
   }
 
   joinRoom(ws, room) {
@@ -71,6 +120,16 @@ class RealtimeWsHub {
 
   removeSocket(ws) {
     const meta = this.clients.get(ws);
+
+    // Tear down any active or ringing voice call tied to this socket immediately
+    for (const [callId, call] of this.activeCalls.entries()) {
+      if (call.callerWs === ws) {
+        this.cleanupCall(callId, "rep_disconnected", true);
+      } else if (call.calleeWs === ws) {
+        this.cleanupCall(callId, "visitor_disconnected", true);
+      }
+    }
+
     if (meta && meta.visitorId) {
       let hasOther = false;
       for (const [otherWs, otherMeta] of this.clients) {
@@ -81,6 +140,10 @@ class RealtimeWsHub {
       }
       if (!hasOther) {
         this.setVisitorPresence(meta.visitorId, { isOnline: false, isTabFocused: false });
+        const ringingCallId = this.visitorActiveCall.get(meta.visitorId);
+        if (ringingCallId) {
+          this.cleanupCall(ringingCallId, "visitor_disconnected", true);
+        }
       }
     }
 
@@ -231,6 +294,172 @@ class RealtimeWsHub {
             this.setVisitorPresence(vId, { isOnline: true, isTabFocused });
           }
           break;
+
+        case "call:invite": {
+          const p = message.payload || {};
+          const { callId, visitorId, callerUserId, callerPersona, brandName, callerTabId } = p;
+          if (!callId || !visitorId) break;
+
+          if (!this.hasConnectedVisitorSocket(visitorId)) {
+            this.sendToSocket(ws, "call:unavailable", {
+              callId,
+              visitorId,
+              reason: "offline",
+              callerTabId,
+            });
+            break;
+          }
+
+          const existingVisitorCallId = this.visitorActiveCall.get(visitorId);
+          if (existingVisitorCallId && existingVisitorCallId !== callId) {
+            this.sendToSocket(ws, "call:busy", {
+              callId,
+              visitorId,
+              reason: "visitor_in_call",
+              callerTabId,
+            });
+            break;
+          }
+
+          if (callerUserId) {
+            const existingRepCallId = this.userActiveCall.get(callerUserId);
+            if (existingRepCallId && existingRepCallId !== callId) {
+              this.sendToSocket(ws, "call:busy", {
+                callId,
+                visitorId,
+                reason: "rep_in_call",
+                callerTabId,
+              });
+              break;
+            }
+          }
+
+          const ringTimeout = setTimeout(() => {
+            const active = this.activeCalls.get(callId);
+            if (active && active.state === "ringing") {
+              this.cleanupCall(callId, "no_answer", true);
+            }
+          }, 45000);
+
+          this.activeCalls.set(callId, {
+            callId,
+            visitorId,
+            callerUserId: callerUserId || null,
+            callerTabId: callerTabId || null,
+            callerWs: ws,
+            calleeWs: null,
+            state: "ringing",
+            startedAt: Date.now(),
+            ringTimeout,
+          });
+          this.visitorActiveCall.set(visitorId, callId);
+          if (callerUserId) {
+            this.userActiveCall.set(callerUserId, callId);
+          }
+
+          this.broadcastToRoom(`visitor_${visitorId}`, "call:invite", {
+            callId,
+            visitorId,
+            callerUserId,
+            callerPersona: callerPersona || "Publishing Specialist",
+            brandName: brandName || "Support Desk",
+            callerTabId,
+          });
+          break;
+        }
+
+        case "call:accept": {
+          const p = message.payload || {};
+          const call = this.activeCalls.get(p.callId);
+          if (!call || call.visitorId !== p.visitorId) {
+            this.sendToSocket(ws, "call:end", {
+              callId: p.callId,
+              visitorId: p.visitorId,
+              reason: "expired",
+            });
+            break;
+          }
+          if (call.state !== "ringing") {
+            // Another tab already accepted this call
+            this.sendToSocket(ws, "call:taken", {
+              callId: p.callId,
+              visitorId: p.visitorId,
+            });
+            break;
+          }
+          if (call.ringTimeout) {
+            clearTimeout(call.ringTimeout);
+            call.ringTimeout = null;
+          }
+          call.state = "connected";
+          call.calleeWs = ws;
+
+          // Tell other visitor tabs to hide the incoming call prompt
+          for (const clientWs of this.rooms.get(`visitor_${call.visitorId}`) || []) {
+            if (clientWs !== ws) {
+              this.sendToSocket(clientWs, "call:taken", {
+                callId: call.callId,
+                visitorId: call.visitorId,
+              });
+            }
+          }
+
+          this.sendToSocket(call.callerWs, "call:accept", {
+            callId: call.callId,
+            visitorId: call.visitorId,
+            callerTabId: call.callerTabId,
+          });
+          break;
+        }
+
+        case "call:decline": {
+          const p = message.payload || {};
+          const call = this.activeCalls.get(p.callId);
+          if (call) {
+            this.cleanupCall(p.callId, p.reason || "declined", false);
+            const declinePayload = {
+              callId: call.callId,
+              visitorId: call.visitorId,
+              reason: p.reason || "declined",
+              callerTabId: call.callerTabId,
+            };
+            this.sendToSocket(call.callerWs, "call:decline", declinePayload);
+            this.broadcastToRoom(`visitor_${call.visitorId}`, "call:taken", declinePayload);
+          }
+          break;
+        }
+
+        case "call:offer":
+        case "call:answer":
+        case "call:ice":
+        case "call:mute_state": {
+          const p = message.payload || {};
+          const call = this.activeCalls.get(p.callId);
+          if (!call) break;
+          if (ws === call.callerWs) {
+            if (call.calleeWs) {
+              this.sendToSocket(call.calleeWs, message.type, p);
+            } else {
+              this.broadcastToRoom(`visitor_${call.visitorId}`, message.type, p);
+            }
+          } else {
+            this.sendToSocket(call.callerWs, message.type, {
+              ...p,
+              callerTabId: call.callerTabId,
+            });
+          }
+          break;
+        }
+
+        case "call:end": {
+          const p = message.payload || {};
+          if (p.callId && this.activeCalls.has(p.callId)) {
+            this.cleanupCall(p.callId, p.reason || "ended", true);
+          } else if (p.visitorId) {
+            this.broadcastToRoom(`visitor_${p.visitorId}`, "call:end", p);
+          }
+          break;
+        }
 
         default:
           if (message.room) {
